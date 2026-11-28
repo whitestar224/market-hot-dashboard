@@ -88,9 +88,11 @@ PANEL_WIDTH = 372
 PANEL_HEIGHT = 224
 HEADER_H = 38
 COLLAPSED_HEIGHT = HEADER_H + 2
-#: 空态高度 = 标题条 + 「等待新提醒…」那一行（含它自己的 pady）。窗口没内容时
-#: 收成这么高，避免一整块空白被当成「卡死」。
-EMPTY_HEIGHT = HEADER_H + 62
+#: 空态高度 = 标题条 + 那一行提示（含它自己的 pady）。窗口没内容时收成这么高，
+#: 避免一整块空白被当成「卡死」。72 是留给「启动后暂无新事件 · 最后一条 19:44
+#: （28 分钟前）」这行长文案的：提示比「等待新提醒…」长得多，62 会让文字贴着底边
+#: 甚至被内容区裁掉下半截（2026-11-28 实测 label 要 48px、内容区只有 42px）。
+EMPTY_HEIGHT = HEADER_H + 72
 # 内容区四周的留白：卡片要「整体居中」，所以上、下、左、右一起给，
 # 而不是像第一版那样顶死在标题条下沿。
 BODY_PAD_TOP = 9
@@ -266,6 +268,24 @@ if _MONITOR_ENUM_PROC is not None:
         ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
         ctypes.POINTER(_Rect), ctypes.c_ssize_t,
     )
+
+
+def make_process_dpi_aware() -> bool:
+    """让本进程按物理像素算坐标（``SetProcessDpiAwareness(2)``）。
+
+    只在**预览/自检**里调，必须在建 ``Tk()`` 之前。正常运行时故意不调：系统会把
+    这个非感知窗口整体放大 1.5 倍，尺寸观感才是用户看到的那样；而截图核对要的是
+    「``GetWindowRect`` 和 ``ImageGrab`` 用同一套像素」，否则截出来整体偏左上。
+    """
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+        return True
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+            return True
+        except Exception:
+            return False
 
 
 def work_area() -> tuple[int, int, int, int] | None:
@@ -655,6 +675,9 @@ class AlertStreamWindow:
         # 事件，`revision` 一直在涨，增量轮询每次都把它当新事件推回来，卡片上却挂着
         # 几个小时前的时间 —— 光靠「首轮不取历史」不够，还得按基线过滤推送。
         self.baseline_ms = int(time.time() * 1000)
+        #: 库里最后一条事件的 activityAt（毫秒）。**只给空态提示用**，不参与过滤 ——
+        #: 基线是「窗口启动那一刻」，这个是「历史上最近一条」，两者别混。
+        self.latest_event_ms = 0
         self.inbox: "list[dict]" = []
         self.inbox_lock = threading.Lock()
         self.stopping = False
@@ -711,14 +734,49 @@ class AlertStreamWindow:
         # 「标题条 + 一行提示」这么高，来第一张卡片再长回 PANEL_HEIGHT。
         return PANEL_HEIGHT if self.cards else EMPTY_HEIGHT
 
+    def _grow_position(self, height: int) -> tuple[int, int]:
+        """长高之后的位置：底边不许掉出屏幕。
+
+        ``_default_position()`` 是拿**空态高度**算的（``bottom - 空态高 - 24``）。
+        空态只有 110 高、一张卡片要 224 —— 来第一张卡片时窗口往下长 114px，底边就
+        盖到任务栏下面去了，卡片底部那排「语音 / 查看 / 叙事」正好在屏幕外看不清
+        （2026-11-28 用户截图「一大半看不见了」的另一半原因）。
+
+        不能指望 ``clamp_to_monitors``：它的规则是「还能戳到一条边就原样放行」，
+        故意允许窗口挂出屏幕，好让用户能把它从一块屏拖到另一块屏。
+        """
+        x, y = self._current_position()
+        probe_y = y + HEADER_H // 2
+        for left, top, right, bottom in screen_work_areas():
+            if left <= x + PANEL_WIDTH // 2 < right and top <= probe_y < bottom:
+                if y + height > bottom:
+                    y = max(top, bottom - height)
+                if y < top:
+                    y = top
+                break
+        return x, y
+
     def _fit_height(self) -> None:
-        """卡片数从 0 变 1（或清空回 0）时按需要重设高度，位置不动。"""
+        """卡片数从 0 变 1（或清空回 0）时按需要重设高度，位置不动。
+
+        **只改窗口几何是不够的**：标题条与正文区都是 `shell` 这个 Canvas 里用
+        ``create_window`` 摆的固定尺寸，那个尺寸是 `_paint_shell()` 在**上一次的
+        面板高度**下算好的。窗口从空态（``EMPTY_HEIGHT``）长到一张卡片高时，
+        正文区 ``body_item`` 还停在 60px —— 卡片只在顶上露出「时间 + 标题」一条，
+        底下的正文全被裁掉，窗口下半截露出的是 shell 的白底
+        （2026-11-28 用户就此问「怎么变成这样了，一大半看不见了」）。
+        所以这里必须跟着重排一次 shell，再按新的视口高度重算上下留白。
+        """
         if self.collapsed:
             return
         try:
-            if int(self.root.winfo_height()) == self._panel_height():
-                return
-            self._place(self.root, self._current_position())
+            resized = int(self.root.winfo_height()) != self._panel_height()
+            if resized:
+                self._place(self.root, self._grow_position(self._panel_height()))
+                self._paint_shell()
+                # 只有真的换了高度才回到最新那条：平时来新卡片不该把用户
+                # 已经翻下去的位置顶回去。
+                self._scroll_to_newest()
         except Exception:
             pass
 
@@ -839,13 +897,46 @@ class AlertStreamWindow:
 
         self._paint_shell()
 
+    def _empty_hint_text(self) -> str:
+        """空态那一行该写什么。
+
+        「等待新提醒…」是窗口刚起来、连游标都还没拿到时的说法。一旦知道库里最后
+        一条事件是几点，就该把它写出来：用户看到一片空最容易以为窗口坏了
+        （2026-11-28「怎么没事件了呢」），而这其实只是「基线之后真的没有新东西」。
+        """
+        if self.latest_event_ms <= 0:
+            return "等待新提醒…"
+        try:
+            stamp = time.strftime("%H:%M", time.localtime(self.latest_event_ms / 1000))
+        except (OSError, ValueError):
+            return "等待新提醒…"
+        minutes = int((time.time() * 1000 - self.latest_event_ms) / 60000)
+        if minutes < 1:
+            ago = "刚刚"
+        elif minutes < 60:
+            ago = f"{minutes} 分钟前"
+        else:
+            ago = f"{minutes // 60} 小时前"
+        return f"启动后暂无新事件 · 最后一条 {stamp}（{ago}）"
+
+    def _refresh_empty_hint(self) -> None:
+        """把空态提示的文案刷成最新的「最后一条几点」。「X 分钟前」得跟着走。"""
+        if self.empty_label is None:
+            return
+        try:
+            text = self._empty_hint_text()
+            if str(self.empty_label.cget("text")) != text:
+                self.empty_label.configure(text=text)
+        except Exception:
+            pass
+
     def _show_empty_hint(self) -> None:
         """空态提示。第一次进窗口要用，「清空」之后也要用 ——
         旧版 clear_cards 只销毁卡片不补提示，清完就是一块纯白（像卡死了）。"""
         if self.empty_label is not None:
             return
         self.empty_label = self.tk.Label(
-            self.list_frame, text="等待新提醒…", bg=BG_PANEL, fg=FG_MUTED,
+            self.list_frame, text=self._empty_hint_text(), bg=BG_PANEL, fg=FG_MUTED,
             # pady 要小：空态窗口高度只有 EMPTY_HEIGHT，留 28 会把提示文字挤出可见区
             # （实测空态窗口里只剩一片空白，正好又变成「看起来卡死」）。
             font=("Microsoft YaHei UI", 9), pady=12,
@@ -1016,8 +1107,8 @@ class AlertStreamWindow:
 
     def toggle_collapse(self) -> None:
         self.collapsed = not self.collapsed
-        x, y = self._current_position()
-        self._place(self.root, (x, y))
+        # 收起/展开也是改高度：展开回一张卡片高时同样可能顶出屏幕底边。
+        self._place(self.root, self._grow_position(self._panel_height()))
         self._paint_shell()
         if not self.collapsed:
             self._scroll_to_newest()
@@ -1047,6 +1138,15 @@ class AlertStreamWindow:
                     # `limit=1` 只是为了让接口有个合法参数，返回的那条**直接丢弃**。
                     payload = fetch_event_flow(self.port, after=None, limit=1)
                     items = []
+                    # 顺手记住「库里最后一条是几点」：空态提示要靠它说明这不是坏了。
+                    # 这里**只赋值、不碰 Tk** —— 这是轮询线程，界面刷新交给 _drain。
+                    for entry in payload.get("items") or []:
+                        try:
+                            self.latest_event_ms = max(
+                                self.latest_event_ms, int(entry.get("activityAt") or 0)
+                            )
+                        except (TypeError, ValueError):
+                            pass
                 else:
                     payload = fetch_event_flow(self.port, after=self.cursor, limit=CARDS_TO_FETCH)
                     items = popup_items(payload)
@@ -1112,6 +1212,8 @@ class AlertStreamWindow:
                         )
                     except Exception:
                         pass
+        # 空态里那句「最后一条 X（N 分钟前）」得跟着时间走，否则放半小时还是旧数字。
+        self._refresh_empty_hint()
         self.root.after(400, self._drain)
 
     def _known_ids(self) -> set:
@@ -1550,6 +1652,11 @@ class AlertStreamWindow:
         多显示器 + 缩放时 Tk 的 ``winfo_rootx/rooty``（逻辑像素）和
         ``ImageGrab.grab()``（虚拟屏物理像素）不是同一个坐标系，靠手算 bbox
         永远会截偏。``GetWindowRect`` 和 ImageGrab 同属物理像素，直接问它要。
+
+        前提是**本进程得是 DPI 感知的**：不感知的话 ``GetWindowRect`` 回的是被
+        虚拟化过的逻辑坐标，ImageGrab 却按物理像素裁 —— 截出来是往左上偏的一大块
+        桌面（2026-11-28 第一次自查就被这个骗了）。预览分支在建窗口之前已经调过
+        :func:`make_process_dpi_aware`。
         """
         try:
             from PIL import ImageGrab
@@ -1793,6 +1900,9 @@ def main() -> int:
         return 0
 
     if args.preview:
+        # 先切 DPI 感知再建窗口：否则下面那张自截图会按逻辑坐标裁物理像素，
+        # 截出来的根本不是这个窗口（见 _selfshot 的说明）。
+        make_process_dpi_aware()
         window = AlertStreamWindow(port=args.port, hotkey=args.hotkey, preview=True)
         shot = Path(tempfile.gettempdir()) / "xys-selfshot.png"
         window.root.after(2600, lambda: window._selfshot(shot))
