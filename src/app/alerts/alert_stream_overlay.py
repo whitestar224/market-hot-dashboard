@@ -967,9 +967,6 @@ class AlertStreamWindow:
     def _header_button_font(self):
         return self._font("header_button", size=9, weight="bold")
 
-    def _header_button_font(self):
-        return self._font("header_button", size=9, weight="bold")
-
     def _paint_shell(self) -> None:
         """摆好标题条与正文区，并画外圈 1px 淡描边。
 
