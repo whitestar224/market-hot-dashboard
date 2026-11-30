@@ -519,8 +519,9 @@ class KolSyncTrackedSeedTests(unittest.TestCase):
 
     2026-11-11 其中三个被用户点名升级成「要弹窗的聪明钱」
     （0xa83b…8811 = antiposition、0xa7d4…2b9f = 米神、0x2ce9…3373 = 枯坐P小将），
-    2026-11-20 又有 0xc2c6…091c（区块日记）被点名，都已移出这份「只记录」清单 ——
-    所以现在是 11 个 / 33 行，但同车观察面仍是 20 人（名字在 KOL_SYNC_TRACK_LABELS
+    2026-11-20 又有 0xc2c6…091c（区块日记）被点名，2026-11-30 又有
+    0xd59b…f62f（鸡哥）被点名，都已移出这份「只记录」清单 ——
+    所以现在是 10 个 / 30 行，但同车观察面仍是 20 人（名字在 KOL_SYNC_TRACK_LABELS
     里单独登记）。
     """
 
@@ -530,11 +531,11 @@ class KolSyncTrackedSeedTests(unittest.TestCase):
         monitor = SMM.SmartMoneyMonitor(Path(tmp.name) / "seed.sqlite", seed_defaults=True)
         self.addCleanup(monitor.close)
         aux = set(SMM.TRACKED_KOL_AUX_WALLETS)
-        self.assertEqual(len(aux), 11)
+        self.assertEqual(len(aux), 10)
         rows = [row for row in monitor.store.list_wallets()
                 if (row["address"] or "").lower() in aux]
         # 每条三链（bsc / ethereum / base）。
-        self.assertEqual(len(rows), 33)
+        self.assertEqual(len(rows), 30)
         for row in rows:
             with self.subTest(address=row["address"], chain=row["chain"]):
                 self.assertTrue(row["enabled"])

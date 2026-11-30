@@ -367,7 +367,9 @@ KOL_TRACK_RECORD_ONLY_THRESHOLD_USD = 1e9
 TRACKED_KOL_AUX_WALLETS: tuple[str, ...] = (
     "0x3391a39a1b508e54a361924a26056c01c1c2c07d",
     "0x4d9644d05fe2123b4eafa8d7fd31b0ea430726f3",
-    "0xd59b6a5dc9126ea0ebacd2d8560584b3ce48f62f",
+    # 0xd59b6a5dc9126ea0ebacd2d8560584b3ce48f62f —— 用户 2026-11-30 点名「鸡哥」，
+    # 已从这里移出、单开一条 seed（见下方 JIGE_WALLET）。同车观察面仍是 20 人：
+    # KOL_SYNC_TRACK_LABELS 补了名字。
     "0x3472ccf6209925204b9cf352171ee150904fda7e",
     "0x01db37579e55ce13f4504019025e36047bdad845",
     "0x7e8fb0392542812476d9f2d0d71c01d1fa0776c5",
@@ -1244,6 +1246,49 @@ DEFAULT_SMART_MONEY_SEEDS = DEFAULT_SMART_MONEY_SEEDS + (
     },
 )
 
+
+# ---------------------------------------------------------------------------
+# 鸡哥（用户 2026-11-30：「还有鸡哥的地址：0xd59b6a5dc9126ea0ebacd2d8560584b3ce48f62f」
+# 紧接着一句「也监控上」）
+#
+# 这个地址原本是 2026-10-27 那批「追踪钱包」之一，在 TRACKED_KOL_AUX_WALLETS 里
+# **只记录、不对单笔弹窗**（阈值 10 亿 U），只用来给「同车」凑人数。用户点名要看它，
+# 于是按 区块日记 / antiposition / 米神 / 枯坐 / TIGER 的同一套流程升级：
+# 移出 aux 清单 → 单开 seed（legacyLabels 认领旧昵称）→ 同车名单补名字。
+#
+# **一个必须提前说的坑**：这个地址从 2026-10-28 入池到现在，BSC/ETH/Base 三条链
+# 一共 **0 笔**事件（同期其他 aux 钱包都是上千笔，记录链路是通的）。链上核验
+# 2026-11-30：BSC nonce 1,460 / 0.671 BNB，ETH nonce 25，Base nonce 38 —— 说明
+# 他确实在 BSC 上有历史活动，但**要么这一个月没从他自己的 EOA 发过 swap，要么他是
+# 用 bot 合约代发**（那种情况 tx 的 from 是机器人地址，按 from 扫永远扫不到）。
+# 所以「加上了」≠「一定会响」：先开着，真长时间一条不弹就得换成他实际签名的钱包。
+#
+# 阈值：库里没有这个地址的历史买单可以回测（0 笔），先按**点名 KOL 的通用档 500U**
+# 开（gake / 0xsun / 冷静 / Hyin 都是这档），用户在面板里随时能按 (链,地址) 改。
+# 三条链保持原样 —— 本来就在轮询面上，不额外占扫描窗口。
+# ---------------------------------------------------------------------------
+JIGE_WALLET = "0xd59b6a5dc9126ea0ebacd2d8560584b3ce48f62f"
+
+DEFAULT_SMART_MONEY_SEEDS = DEFAULT_SMART_MONEY_SEEDS + (
+    {
+        "address": JIGE_WALLET,
+        "nickname": "鸡哥",
+        "sourceName": "用户点名 · KOL",
+        "sourceUrl": f"https://gmgn.ai/bsc/address/{JIGE_WALLET}",
+        "sourceEvidence": (
+            "用户 2026-11-30：「还有鸡哥的地址：0xd59b6a5dc9126ea0ebacd2d8560584b3ce48f62f」"
+            "「也监控上」。该地址 2026-10-27 就在 20 个追踪钱包里，一直是只记录不弹窗"
+            "（阈值 10 亿 U）。链上核验 2026-11-30：BSC nonce 1,460 / 0.671 BNB、"
+            "ETH nonce 25、Base nonce 38，主战场 BSC。"
+            "注意：入池以来库里 0 笔买单事件，若长期不响需换他实际签名的钱包。"
+        ),
+        "chains": ("bsc", "ethereum", "base"),
+        "alertThresholdUsd": 500.0,
+        # aux 清单自动生成的旧昵称，登记后重启自动改名（repair_legacy_seed_labels）。
+        "legacyLabels": (("追踪 · 0xd59b…f62f", "用户追踪钱包清单"),),
+    },
+)
+
 DEFAULT_SMART_MONEY_SEED_ADDRESSES = tuple(row["address"] for row in DEFAULT_SMART_MONEY_SEEDS)
 
 # ---------------------------------------------------------------------------
@@ -1349,6 +1394,9 @@ KOL_SYNC_TRACK_LABELS: dict[str, str] = {
     # 「TIGER + 1 核心 + 1 外围」仍然静默，那是挡辅助钱包凑数的既有设计。
     # 回归：`tests/test_kol_sync.py::TigerKolSyncParticipationTests`。
     TIGER_WALLET: "TIGER",
+    # 用户 2026-11-30 点名要单笔弹窗（原本也在 aux 清单里，移出后名字必须在这里补上，
+    # 否则同车观察面会从 20 人变成 19 人 —— 这是升级老地址的固定第三步）。
+    JIGE_WALLET: "鸡哥",
     **{address: f"追踪 {_short_wallet(address)}" for address in TRACKED_KOL_AUX_WALLETS},
 }
 
