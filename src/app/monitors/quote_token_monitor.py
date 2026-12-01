@@ -16,8 +16,8 @@
 
 ## 数据源：GeckoTerminal ``/networks/{net}/new_pools``
 
-* 免费、无 key、四条链全覆盖 —— 实测 `bsc` / `solana` / `robinhood` / `elysium`
-  各回 20 个池子，最池子建池时间是「8 秒前」，`pool_created_at` 精确到秒；
+* 免费、无 key、多条链覆盖 —— 实测 `bsc` / `solana` / `robinhood` / `elysium`
+  各回 20 个池子，最新池子建池时间是「8 秒前」，`pool_created_at` 精确到秒；
 * `attributes.reserve_in_usd` 直接给流动性快照，省掉第二轮请求；
 * 计价侧地址在 `relationships.quote_token.data.id`，但**默认响应里没有**，必须显式
   `include=base_token,quote_token,dex` 才能拿到 symbol / name。
@@ -82,8 +82,23 @@ GT_NETWORKS: dict[str, str] = {
     "elysium": "elysium",
 }
 
-#: 盯这四条链（用户 2026-11-30 点名：「BSC，SOL，ROBINHOOD，ELYSIUM 都加上」）。
-QUOTE_TOKEN_CHAINS: tuple[str, ...] = ("bsc", "solana", "robinhood", "elysium")
+#: 盯这几条链（用户 2026-11-30 点名 BSC/SOL/ROBINHOOD/ELYSIUM）。
+#:
+#: **2026-12-01 把 Solana 摘掉了。** 原因不是没实现，而是这条链上「出现在计价侧」
+#: 根本没有信号量：pump.fun 允许任意两个币开池，`Orange` 14:17 上线，14:29 就已经有
+#: `OI/Orange`、`Paws/Orange` 等 8 个 `X/Orange` 池，于是它被判成「新报价代币」弹了出来 ——
+#: 而用户 GMGN 上这张卡片的报价明明写着 **SOL**。GT 的 `relationships.quote_token` 与
+#: GMGN 卡面那个「报价币」不是一回事：GT 认「池子里谁是计价侧」，GMGN 认「这个币的主对」。
+#: BSC 上两者恰好一致（`马嘉祺/MINIMAXB`、`WCI6900/T21B`，用户两张截图都对得上），
+#: Solana 上差得远。
+#:
+#: 想要 SOL 回来：`QUOTE_TOKEN_CHAINS=bsc,solana,robinhood,elysium`，但得先接 GMGN 的
+#: pair 字段来对齐口径（GT 单源做不到）。
+QUOTE_TOKEN_CHAINS: tuple[str, ...] = tuple(
+    part.strip().lower()
+    for part in str(os.getenv("QUOTE_TOKEN_CHAINS", "bsc,robinhood,elysium") or "").split(",")
+    if part.strip()
+) or ("bsc", "robinhood", "elysium")
 
 CHAIN_LABELS: dict[str, str] = {
     "bsc": "BSC",
@@ -665,7 +680,7 @@ def _pick_url(value: Any) -> str:
 
 
 class QuoteTokenMonitor:
-    """轮询四条链的新池，发现「新报价代币 / 新配对池」就回调（排版在 ``server.py``）。"""
+    """轮询各链的新池，发现「新报价代币」就回调（排版在 ``server.py``）。"""
 
     def __init__(
         self,
@@ -711,7 +726,7 @@ class QuoteTokenMonitor:
         self._verify_breaker_until = 0.0
         self._last_prune_at = 0.0
         #: 轮转起点。链的顺序每轮转一格 —— 万一某条链总在「配额用完的位置」，
-        #: 固定顺序会让它永远吃不到；轮转保证四条链机会均等。
+        #: 固定顺序会让它永远吃不到；轮转保证每条链机会均等。
         self._rotation = 0
 
     # -- 回调 / 开关 ---------------------------------------------------
