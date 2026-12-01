@@ -161,6 +161,10 @@ from app.monitors.smart_money_monitor import CHAIN_META as SMART_MONEY_CHAIN_MET
 # 战壕「新创建」的关键词弹窗（用户 2026-11-25）：BSC / Solana / Robinhood 上刚发出来的币，
 # 名字或中文译名命中关键词就第一时间弹一条。关键词表在它自己的 sqlite 里，可增删。
 from app.monitors import new_token_alert_monitor as NEW_TOKEN_ALERTS_MODULE
+# 链上「新报价代币 / 新配对底池」（用户 2026-11-30）：盯 BSC / Solana / Robinhood /
+# Elysium 上新出现的**计价侧**资产，以及已有计价资产的新配对池。数据源 GeckoTerminal
+# 的 new_pools（免费无 key，四链全覆盖），全量入库、少量弹窗，判定逻辑全在这个模块里。
+from app.monitors import quote_token_monitor as QUOTE_TOKEN_MODULE
 # RootData 项目热门榜（2026-11-07）：页面挂在腾讯云 WAF 后面，服务器直连只会拿到
 # 滑块验证码页，所以取数走「专用 Chrome 抓一次 → 落快照」，榜单只读快照。
 from app.sources import rootdata_projects as ROOTDATA_PROJECTS
@@ -1041,6 +1045,11 @@ DESKTOP_ALERT_MARKER_DIR.mkdir(exist_ok=True)
 NEW_TOKEN_FEED = NEW_TOKEN_ALERTS_MODULE.NewTokenFeed()
 NEW_TOKEN_ALERTS = NEW_TOKEN_ALERTS_MODULE.NewTokenAlertMonitor(
     PERSIST_CACHE_DIR / "new_token_alerts.sqlite", feed=NEW_TOKEN_FEED
+)
+# 新报价代币 / 新配对底池。和上面一样用**独立**的 sqlite（不碰主库、不用应用锁），
+# 首轮只建基线，之后才弹。
+QUOTE_TOKENS = QUOTE_TOKEN_MODULE.QuoteTokenMonitor(
+    PERSIST_CACHE_DIR / "quote_tokens.sqlite"
 )
 WECHAT_AUTH_ALERT_LAST_AT = 0.0
 WECHAT_AUTH_MONITOR_ACTIVE = False
@@ -27896,6 +27905,144 @@ def send_new_token_keyword_desktop_alert(context: dict[str, Any]) -> dict[str, A
 # 模块级注册（不是 main()）：轮询线程由 main() 启动，但回调本身没有进程依赖，
 # 放在这里保证「谁跑轮询谁就有弹窗」。
 NEW_TOKEN_ALERTS.set_alert_callback(send_new_token_keyword_desktop_alert)
+
+
+def _quote_pool_age_text(age_seconds: int) -> str:
+    """建池距今多久。口径和新币那条一致，只是多一个「天」档（可以跨重启补报）。"""
+    if age_seconds < 60:
+        return f"{max(0, age_seconds)} 秒"
+    if age_seconds < 3600:
+        return f"{age_seconds // 60} 分钟"
+    if age_seconds < 86400:
+        return f"{age_seconds // 3600} 小时"
+    return f"{age_seconds // 86400} 天"
+
+
+def send_quote_pool_desktop_alert(context: dict[str, Any]) -> dict[str, Any]:
+    """链上新报价代币 / 新配对底池 → 弹窗（用户 2026-11-30）。
+
+    需求原话：「有没有办法监控到链上的新增底池，比如今天新增了一个腾讯股票代币底池」，
+    随后澄清「我说的是新的底池，不是新的币，也就是之前就没出现过的一个可以用来做
+    配对的底池报价代币」。所以这条消息的**主语是计价侧**：
+
+    * ``kind=new-quote``：某个币第一次被当成计价资产（``CLOUD/ANTHROPIC`` 里的
+      ``ANTHROPIC``）—— 这比「又发了个币」稀缺得多，通常意味着一个题材被验收了；
+    * ``kind=new-pool``：已经有报价地位的币又开了一个新配对池（``XXX/ANTB``）。
+
+    判定、去重、限流全在 ``quote_token_monitor``，这里只排版。
+    ``queuePriority`` 给 110 —— 与「结构观察」同档，低于战壕新币（140，那个窗口按分钟
+    算）；**不动静音**，红色仍然只留给 Alpha 控盘那种真风险。
+    """
+    if not isinstance(context, dict):
+        return {"ok": False, "error": "invalid quote-token context"}
+    if not QUOTE_TOKENS.alerts_enabled():
+        return {"ok": True, "skipped": True, "reason": "quote-token popups disabled"}
+    chain = clean_feed_text(context.get("chain"), 30).lower()
+    chain_meta = SMART_MONEY_CHAIN_META.get(chain) or {}
+    chain_label = clean_feed_text(chain_meta.get("label"), 30) or chain or "链上"
+    kind = clean_feed_text(context.get("kind"), 20) or "new-pool"
+    is_new_quote = kind == "new-quote"
+
+    quote_symbol = clean_feed_text(context.get("quoteSymbol") or "未知报价币", 40)
+    base_symbol = clean_feed_text(context.get("baseSymbol") or "未知代币", 40)
+    quote_address = clean_feed_text(context.get("quoteAddress"), 180)
+    base_address = clean_feed_text(context.get("baseAddress"), 180)
+    pool_address = clean_feed_text(context.get("pool"), 120)
+    pool_name = clean_feed_text(context.get("poolName"), 60) or f"{base_symbol}/{quote_symbol}"
+    dex = clean_feed_text(context.get("dex"), 40)
+    liquidity = max(0.0, safe_float(context.get("liquidityUsd")))
+    created = int(safe_float(context.get("createdAt")))
+    age_seconds = max(0, int((time.time() * 1000 - created) / 1000)) if created else 0
+    age_text = _quote_pool_age_text(age_seconds)
+    pair_index = max(0, int(safe_float(context.get("pairIndex"))))
+    verified = bool(context.get("verified"))
+
+    # 去重 key 里的合约：EVM 统一小写，Solana base58 原样（小写就是另一个 mint）。
+    def key_part(value: str) -> str:
+        return value.lower() if value.lower().startswith("0x") else value
+
+    if is_new_quote:
+        title = f"新报价代币：{quote_symbol}"
+        if liquidity >= 1:
+            title = f"{title} · 首池 ${liquidity:,.0f}"
+        body_parts = [chain_label]
+        if dex:
+            body_parts.append(dex)
+        body_parts.append(f"首池 {pool_name}")
+        body_parts.append(f"流动性 ${liquidity:,.0f}" if liquidity >= 1 else "流动性尚未注入")
+        body_parts.append(f"{age_text}前建池")
+        if not verified:
+            # 反查没拿到（429 熔断 / 接口失败）时据实标注 —— 不能假装核实过。
+            body_parts.append("历史未核实")
+        headline = "新报价代币"
+        view_address = quote_address or base_address
+        speech = (
+            f"{chain_label} 出现新的报价代币 {quote_symbol}，"
+            f"首个交易对 {pool_name}，流动性 {liquidity:,.0f} 美元"
+        )
+    else:
+        title = f"新增配对池：{base_symbol}/{quote_symbol}"
+        if liquidity >= 1:
+            title = f"{title} · ${liquidity:,.0f}"
+        body_parts = [chain_label]
+        if dex:
+            body_parts.append(dex)
+        if pair_index > 1:
+            body_parts.append(f"{quote_symbol} 第 {pair_index} 个配对池")
+        else:
+            body_parts.append(f"{quote_symbol} 的新配对池")
+        body_parts.append(f"流动性 ${liquidity:,.0f}" if liquidity >= 1 else "流动性尚未注入")
+        body_parts.append(f"{age_text}前建池")
+        headline = "新配对池"
+        view_address = base_address or quote_address
+        speech = (
+            f"{chain_label} 上 {quote_symbol} 新增配对池 {base_symbol}，"
+            f"流动性 {liquidity:,.0f} 美元"
+        )
+
+    url = onchain_token_view_url(chain, view_address) if view_address else ""
+    # `priority` 在卡片头里是拼在 `kind` 后面的（``kind · priority``），所以这里**只放
+    # 限定语**，绝不重复 kind —— 早先写成「新报价代币 · Robinhood」，卡片上就变成
+    # 「新报价代币 · 新报价代币 · Robinhood」，还把左边的时分秒挤没了。
+    if is_new_quote:
+        # 首池金额已经在标题里了，卡头再写一遍就是重复。
+        qualifier = "首次作计价"
+    else:
+        qualifier = f"第 {pair_index} 个" if pair_index > 0 else "新配对"
+    return launch_desktop_alert({
+        "key": (
+            f"quote-new:{key_part(chain)}:{key_part(quote_address)}"[:220]
+            if is_new_quote
+            else f"quote-pool:{key_part(chain)}:{key_part(pool_address)}"[:220]
+        ),
+        "kind": headline,
+        "source": "链上新池",
+        "sourceLabel": "新池",
+        "sourceType": "quote-token-new" if is_new_quote else "quote-pool-new",
+        "sourceId": "quote-token-new" if is_new_quote else "quote-pool-new",
+        "title": title[:92],
+        "body": " · ".join(part for part in body_parts if part)[:180],
+        "contractAddress": view_address,
+        "chain": chain,
+        "url": url,
+        "time": created or int(time.time() * 1000),
+        "priority": qualifier[:18],
+        "queuePriority": 110,
+        "speech": speech,
+        "originalText": json.dumps(
+            {
+                "chain": chain, "kind": kind, "pool": pool_address, "poolName": pool_name,
+                "dex": dex, "quoteAddress": quote_address, "quoteSymbol": quote_symbol,
+                "baseAddress": base_address, "baseSymbol": base_symbol,
+                "liquidityUsd": liquidity, "pairIndex": pair_index, "verified": verified,
+            },
+            ensure_ascii=False,
+        )[:1200],
+    })
+
+
+# 同样是模块级注册（轮询线程由 main() 启动，回调本身没有进程依赖）。
+QUOTE_TOKENS.set_alert_callback(send_quote_pool_desktop_alert)
 
 
 def send_sandwich_detected_desktop_alert(event: dict[str, Any]) -> dict[str, Any]:
@@ -58210,6 +58357,19 @@ class Handler(SimpleHTTPRequestHandler):
                 "feed": NEW_TOKEN_FEED.status(),
             })
             return
+        if parsed.path == "/api/quote-token-monitor":
+            # 诊断用：四条链上「新出现的计价侧资产」看板。`refresh=1` 立刻跑一轮
+            # （会真的打 GeckoTerminal，有 429 风险，所以只给本机/管理员）。
+            query = parse_qs(parsed.query)
+            if (query.get("refresh") or [""])[0] in ("1", "true", "yes") \
+                    and self.request_is_local_or_admin():
+                threading.Thread(
+                    target=QUOTE_TOKENS.poll_once,
+                    daemon=True,
+                    name="quote-token-manual-cycle",
+                ).start()
+            self.send_json(QUOTE_TOKENS.payload())
+            return
         if parsed.path == "/api/smart-money-monitor":
             if force_refresh and self.request_is_local_or_admin():
                 threading.Thread(
@@ -60517,6 +60677,10 @@ def main():
         # 战壕新币的关键词弹窗（用户 2026-11-25）：20 秒一轮、只盯 BSC/Solana/Robinhood
         # 的「新创建」列。只让主端口扫，多端口并存时不要双倍烧 GMGN 配额。
         NEW_TOKEN_ALERTS.start()
+        # 链上新报价代币 / 新配对底池（用户 2026-11-30）：60 秒一轮、四条链
+        # （BSC / Solana / Robinhood / Elysium）。打的是 GeckoTerminal 免费档，
+        # 分钟级配额（约 30 次），多端口并存时绝对不能双开 —— 会互相把对方挤成 429。
+        QUOTE_TOKENS.start()
     # 被夹检测只做「自己钱包的交易记录」回链取证。它不在榜单页的卡片名单里
     # （那是 12 个行情榜单），所以静音不走榜单开关，而是子板块自己的弹窗总开关，
     # 在 send_sandwich_detected_desktop_alert 入口拦。多端口并存时只有主端口扫链。

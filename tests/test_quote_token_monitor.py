@@ -1,0 +1,336 @@
+"""链上新报价代币 / 新配对底池（用户 2026-11-30）。
+
+需求原话：「有没有办法监控到链上的新增底池，比如今天新增了一个腾讯股票代币底池」，
+随后澄清「我说的是新的底池，不是新的币，也就是之前就没出现过的一个可以用来做配对的
+底池报价代币」。
+
+三条线各自验：
+
+* 归一化：GT 的 `new_pools` 响应（`{net}_{address}` 前缀、ISO 时间、字符串化的
+  reserve_in_usd）能被拆成「池子 + 标的侧 + 计价侧」；
+* 判定：主流计价资产放过、首轮只建基线、新报价代币弹一条、之后前 3 个配对池各一条、
+  第 4 个起要 ≥$20k、老池子不弹、同一池子不重复弹、每小时上限；
+* 排版落在 ``server.send_quote_pool_desktop_alert``，断言标题正文能拼出来。
+
+数据源用假 fetcher 注入，不联网。
+"""
+
+import sys as _sys
+import time
+import unittest
+from pathlib import Path as _Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+# --- 业务代码在 src/ 下：把它加进 sys.path 才能 `from app.x import y` ---------
+_SRC_DIR = _Path(__file__).resolve().parents[1] / "src"
+if str(_SRC_DIR) not in _sys.path:
+    _sys.path.insert(0, str(_SRC_DIR))
+# ---------------------------------------------------------------------------
+from app.monitors import quote_token_monitor as QTM
+import server
+
+NOW_MS = int(time.time() * 1000)
+WBNB = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
+# 一个**不在**白名单里的报价代币地址（ANTB 那一类）。
+QUOTE = "0x38dd2678000000000000000000000000000abcde"
+BASE = "0x1111111111111111111111111111111111111111"
+
+
+def pool(
+    address="0x" + "a" * 40,
+    *,
+    chain="bsc",
+    name="NEW / ANTB",
+    quote=QUOTE,
+    quote_symbol="ANTB",
+    base=BASE,
+    base_symbol="NEW",
+    liquidity=32000.0,
+    age_seconds=60,
+    dex="pancakeswap v2",
+):
+    return {
+        "chain": chain,
+        "pool": address,
+        "poolName": name,
+        "dex": dex,
+        "createdAt": NOW_MS - age_seconds * 1000,
+        "liquidityUsd": liquidity,
+        "base": {"address": base, "symbol": base_symbol, "name": base_symbol},
+        "quote": {"address": quote, "symbol": quote_symbol, "name": quote_symbol},
+        "observedAt": NOW_MS,
+    }
+
+
+def make_monitor(rows_by_chain, *, lookup=None, chains=("bsc",), directory=None):
+    # Windows 上 sqlite 句柄偶尔要等 GC 才放，清理失败不该让测试红。
+    tmp = directory or TemporaryDirectory(ignore_cleanup_errors=True)
+    monitor = QTM.QuoteTokenMonitor(
+        _Path(tmp.name) / "quote.sqlite",
+        chains=chains,
+        fetcher=lambda chain: list(rows_by_chain.get(chain) or []),
+        pool_lookup=lookup or (lambda chain, address: None),
+    )
+    return monitor, tmp
+
+
+class NormalizeTests(unittest.TestCase):
+    def test_strips_network_prefix_and_reads_both_sides(self):
+        payload = {
+            "data": [
+                {
+                    "id": "bsc_0x" + "b" * 40,
+                    "attributes": {
+                        "address": "0x" + "b" * 40,
+                        "name": "NEW / ANTB",
+                        "pool_created_at": "2026-11-30T10:00:00Z",
+                        "reserve_in_usd": "32000.5",
+                        "dex_id": "pancakeswap-v2",
+                    },
+                    "relationships": {
+                        "base_token": {"data": {"id": "bsc_0x" + "1" * 40}},
+                        "quote_token": {"data": {"id": "bsc_0x" + "2" * 40}},
+                    },
+                }
+            ],
+            "included": [
+                {"id": "bsc_0x" + "1" * 40, "attributes": {"symbol": "new", "name": "New Coin"}},
+                {"id": "bsc_0x" + "2" * 40, "attributes": {"symbol": "antb", "name": "ANTB"}},
+            ],
+        }
+        rows = QTM.normalize_new_pool_rows(payload, "bsc")
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["pool"], "0x" + "b" * 40)
+        self.assertEqual(row["base"]["address"], "0x" + "1" * 40)
+        self.assertEqual(row["base"]["symbol"], "NEW")
+        self.assertEqual(row["quote"]["address"], "0x" + "2" * 40)
+        self.assertEqual(row["quote"]["symbol"], "ANTB")
+        self.assertAlmostEqual(row["liquidityUsd"], 32000.5)
+        self.assertEqual(row["createdAt"], 1796032800000)
+
+    def test_solana_mint_keeps_case(self):
+        # base58 大小写敏感：小写化就是另一个 mint，绝不能动。
+        mint = "So11111111111111111111111111111111111111112"
+        self.assertEqual(QTM.quote_identity("solana", mint), mint)
+        self.assertEqual(QTM.quote_identity("bsc", "0x" + "A" * 40).lower(), "0x" + "a" * 40)
+        self.assertEqual(QTM.quote_identity("bsc", "not-an-address"), "")
+
+    def test_mainstream_whitelist(self):
+        self.assertEqual(QTM.mainstream_quote_label("bsc", WBNB), "WBNB")
+        self.assertEqual(QTM.mainstream_quote_label("bsc", QTM.NATIVE_PSEUDO), "BNB")
+        self.assertEqual(QTM.mainstream_quote_label("robinhood", QTM.NATIVE_PSEUDO_E), "ETH")
+        self.assertEqual(QTM.mainstream_quote_label("elysium", QTM.NATIVE_PSEUDO), "HYPE")
+        self.assertEqual(QTM.mainstream_quote_label("bsc", QUOTE), "")
+
+
+class DecisionTests(unittest.TestCase):
+    def test_first_cycle_is_baseline_only(self):
+        monitor, tmp = make_monitor({"bsc": [pool()]})
+        with tmp:
+            self.assertEqual(monitor.poll_once(), [])
+            self.assertEqual(monitor.store.setting("baseline:bsc"), "1")
+            row = monitor.store.quote_row("bsc", QUOTE)
+            self.assertEqual(row["status"], "baseline")
+            self.assertEqual(row["alerted_at"], 0)
+            monitor.close()
+
+    def test_mainstream_quote_never_enters_quote_table(self):
+        monitor, tmp = make_monitor({"bsc": [pool(quote=WBNB, quote_symbol="WBNB")]})
+        with tmp:
+            monitor.poll_once()
+            monitor.poll_once()
+            self.assertIsNone(monitor.store.quote_row("bsc", WBNB))
+            monitor.close()
+
+    def test_new_quote_token_alerts_once_then_first_three_pools(self):
+        monitor, tmp = make_monitor({"bsc": []})
+        with tmp:
+            monitor.poll_once()  # 建基线
+            events = []
+            monitor.set_alert_callback(events.append)
+
+            monitor._fetch_chain = lambda chain: [pool("0x" + "1" * 40)]
+            hits = monitor.poll_once()
+            self.assertEqual([hit["kind"] for hit in hits], ["new-quote"])
+            self.assertEqual(hits[0]["quoteSymbol"], "ANTB")
+
+            # 第 2、3 个配对池（流动性 600 ≥ 500）各一条
+            for index, address in enumerate(("0x" + "2" * 40, "0x" + "3" * 40), start=2):
+                monitor._fetch_chain = lambda chain, a=address, i=index: [
+                    pool(a, name=f"N{i} / ANTB", base_symbol=f"N{i}", liquidity=600.0)
+                ]
+                hits = monitor.poll_once()
+                self.assertEqual([hit["kind"] for hit in hits], ["new-pool"])
+                self.assertEqual(hits[0]["pairIndex"], index)
+
+            # 第 4 个池子只有 600 → 低于 $20k 门槛，不弹
+            monitor._fetch_chain = lambda chain: [
+                pool("0x" + "4" * 40, name="N4 / ANTB", base_symbol="N4", liquidity=600.0)
+            ]
+            self.assertEqual(monitor.poll_once(), [])
+
+            # 第 5 个池子 25,000 → 弹
+            monitor._fetch_chain = lambda chain: [
+                pool("0x" + "5" * 40, name="BIG / ANTB", base_symbol="BIG", liquidity=25000.0)
+            ]
+            hits = monitor.poll_once()
+            self.assertEqual([hit["kind"] for hit in hits], ["new-pool"])
+            self.assertEqual(hits[0]["baseSymbol"], "BIG")
+
+            # 同一批再给一次 → 不重复弹
+            self.assertEqual(monitor.poll_once(), [])
+            monitor.close()
+
+    def test_low_liquidity_first_pool_is_silent_but_token_is_kept(self):
+        monitor, tmp = make_monitor({"bsc": []})
+        with tmp:
+            monitor.poll_once()
+            monitor._fetch_chain = lambda chain: [pool(liquidity=0.0)]
+            self.assertEqual(monitor.poll_once(), [])
+            self.assertEqual(monitor.store.quote_row("bsc", QUOTE)["status"], "new")
+            # 下一个池子流动性够了 → 补报「新报价代币」那条，而不是「第 1 个配对池」
+            monitor._fetch_chain = lambda chain: [
+                pool("0x" + "9" * 40, name="GOOD / ANTB", liquidity=900.0)
+            ]
+            hits = monitor.poll_once()
+            self.assertEqual([hit["kind"] for hit in hits], ["new-quote"])
+            monitor.close()
+
+    def test_pool_older_than_window_is_legacy(self):
+        # 池子自己都老过 24 小时窗口了 → 不是「刚出现的报价代币」，只入库。
+        monitor, tmp = make_monitor({"bsc": []})
+        with tmp:
+            monitor.poll_once()
+            monitor._fetch_chain = lambda chain: [pool(age_seconds=30 * 3600)]
+            self.assertEqual(monitor.poll_once(), [])
+            self.assertEqual(monitor.store.quote_row("bsc", QUOTE)["status"], "legacy")
+            monitor.close()
+
+    def test_known_quote_old_pair_pool_is_silent(self):
+        # 已知报价代币：8 小时前建的配对池超过 6 小时窗口，静默入册（防重启补数据炸屏）。
+        monitor, tmp = make_monitor({"bsc": []})
+        with tmp:
+            monitor.poll_once()
+            monitor._fetch_chain = lambda chain: [pool("0x" + "1" * 40)]
+            self.assertEqual(len(monitor.poll_once()), 1)
+            monitor._fetch_chain = lambda chain: [
+                pool("0x" + "2" * 40, name="OLD / ANTB", base_symbol="OLD",
+                     liquidity=99999.0, age_seconds=8 * 3600)
+            ]
+            self.assertEqual(monitor.poll_once(), [])
+            monitor.close()
+
+    def test_reverse_lookup_marks_legacy_token(self):
+        # 反查说「它 3 天前就当过计价侧」→ 不算新报价代币，只入库。
+        monitor, tmp = make_monitor(
+            {"bsc": []}, lookup=lambda chain, address: NOW_MS - 3 * 86400 * 1000
+        )
+        with tmp:
+            monitor.poll_once()
+            monitor._fetch_chain = lambda chain: [pool()]
+            self.assertEqual(monitor.poll_once(), [])
+            self.assertEqual(monitor.store.quote_row("bsc", QUOTE)["status"], "legacy")
+            monitor.close()
+
+    def test_hourly_cap_stops_alerting_but_keeps_recording(self):
+        chains = ("bsc", "solana", "robinhood", "elysium")
+        monitor, tmp = make_monitor({chain: [] for chain in chains}, chains=chains)
+        with tmp:
+            monitor.poll_once()
+
+            def fresh(chain):
+                # 每轮每链给一个新的报价代币（地址不同，symbol 相同 —— 按地址去重）
+                seed = monitor._rotation
+                address = "0x" + f"{abs(hash((chain, seed))) % (16 ** 40):040x}"
+                return [pool(address, chain=chain, quote=address, liquidity=9000.0)]
+
+            monitor._fetch_chain = fresh
+            total = 0
+            for _ in range(QTM.QUOTE_MAX_PER_HOUR + 4):
+                total += len(monitor.poll_once())
+            self.assertEqual(total, QTM.QUOTE_MAX_PER_HOUR)
+            monitor.close()
+
+    def test_fetch_failure_is_not_an_empty_board(self):
+        monitor, tmp = make_monitor({"bsc": []})
+        with tmp:
+            def boom(chain):
+                raise RuntimeError("boom")
+
+            monitor._fetch_chain = boom
+            self.assertEqual(monitor.poll_once(), [])
+            status = monitor.status()
+            self.assertIn("bsc", status["chainErrors"])
+            # 失败那轮**不算**基线：下一轮仍按「首轮」处理，绝不把突发当新币炸出来。
+            self.assertFalse(status["baselineDone"]["bsc"])
+            monitor.close()
+
+
+class AlertFormatTests(unittest.TestCase):
+    def _capture(self, context):
+        with patch.object(server, "launch_desktop_alert", side_effect=lambda payload: payload):
+            return server.send_quote_pool_desktop_alert(context)
+
+    def test_new_quote_title_and_body(self):
+        payload = self._capture(
+            {
+                "kind": "new-quote", "chain": "robinhood",
+                "pool": "0x" + "b" * 40, "poolName": "CLOUD / ANTHROPIC",
+                "dex": "uniswap v3", "quoteAddress": "0x" + "c" * 40,
+                "quoteSymbol": "ANTHROPIC", "baseAddress": "0x" + "d" * 40,
+                "baseSymbol": "CLOUD", "liquidityUsd": 8249.0,
+                "createdAt": int(time.time() * 1000) - 120000, "verified": True,
+            }
+        )
+        self.assertEqual(payload["kind"], "新报价代币")
+        self.assertIn("ANTHROPIC", payload["title"])
+        self.assertIn("$8,249", payload["title"])
+        self.assertIn("首池 CLOUD / ANTHROPIC", payload["body"])
+        self.assertIn("Robinhood", payload["body"])
+        self.assertEqual(payload["queuePriority"], 110)
+        self.assertLessEqual(len(payload["title"]), 92)
+        self.assertLessEqual(len(payload["body"]), 180)
+        self.assertLessEqual(len(payload["priority"]), 18)
+
+    def test_unverified_is_labelled(self):
+        payload = self._capture(
+            {
+                "kind": "new-quote", "chain": "bsc", "quoteSymbol": "ANTB",
+                "quoteAddress": "0x" + "c" * 40, "baseSymbol": "ANT",
+                "liquidityUsd": 32000.0, "verified": False,
+                "createdAt": int(time.time() * 1000) - 60000,
+            }
+        )
+        self.assertIn("历史未核实", payload["body"])
+
+    def test_new_pool_title_uses_pair(self):
+        payload = self._capture(
+            {
+                "kind": "new-pool", "chain": "bsc", "pool": "0x" + "e" * 40,
+                "poolName": "ZEC / ANTB", "quoteSymbol": "ANTB", "baseSymbol": "ZEC",
+                "quoteAddress": "0x" + "c" * 40, "baseAddress": "0x" + "f" * 40,
+                "liquidityUsd": 24500.0, "pairIndex": 2, "verified": True,
+                "createdAt": int(time.time() * 1000) - 300000,
+            }
+        )
+        self.assertEqual(payload["kind"], "新配对池")
+        self.assertIn("ZEC/ANTB", payload["title"])
+        self.assertIn("第 2 个配对池", payload["body"])
+        self.assertEqual(payload["queuePriority"], 110)
+
+    def test_disabled_switch_skips(self):
+        original = server.QUOTE_TOKENS.alerts_enabled()
+        try:
+            server.QUOTE_TOKENS.set_alerts_enabled(False)
+            result = server.send_quote_pool_desktop_alert(
+                {"kind": "new-pool", "chain": "bsc", "quoteSymbol": "X", "baseSymbol": "Y"}
+            )
+            self.assertTrue(result.get("skipped"))
+        finally:
+            server.QUOTE_TOKENS.set_alerts_enabled(original)
+
+
+if __name__ == "__main__":
+    unittest.main()

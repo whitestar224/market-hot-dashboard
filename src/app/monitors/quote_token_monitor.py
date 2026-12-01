@@ -1,0 +1,1055 @@
+"""链上「新报价代币 / 新配对底池」监控（用户 2026-11-30）。
+
+需求原话是：「有没有办法监控到链上的新增底池，比如今天新增了一个腾讯股票代币底池」，
+随后澄清了一次：「我说的是新的底池，不是新的币，也就是**之前就没出现过的一个可以用来
+做配对的底池报价代币**」。所以这条线盯的不是「又发了个币」，而是：
+
+* **新报价代币（quote token）** —— 某个代币第一次出现在交易对的**计价侧**。比如
+  Robinhood 上新出现的 `CLOUD/ANTHROPIC`，`ANTHROPIC` 之前从没被当成计价资产用过，
+  这一对就是「新报价池」；又比如 BSC 上的 `ANT/ANTB`，`ANTB` 是新的计价侧。
+* **已有报价代币的配对底池** —— `ANTB` 已经被当成计价资产了，之后 `XXX/ANTB` 每开一个
+  新池，说明有人在这个计价单位下上新标的。
+
+为什么这条线有价值：新报价代币通常是**某一个题材被验收之后**才出现的 —— 有人先做出
+`XXX`，别人觉得它够格当计价单位，才会拿它去配一堆新币。它比「新币」信号更稀缺
+（BSC 每小时 228 个新池，其中计价侧是主流资产 BNB/WBNB/USDT 的占九成以上）。
+
+## 数据源：GeckoTerminal ``/networks/{net}/new_pools``
+
+* 免费、无 key、四条链全覆盖 —— 实测 `bsc` / `solana` / `robinhood` / `elysium`
+  各回 20 个池子，最池子建池时间是「8 秒前」，`pool_created_at` 精确到秒；
+* `attributes.reserve_in_usd` 直接给流动性快照，省掉第二轮请求；
+* 计价侧地址在 `relationships.quote_token.data.id`，但**默认响应里没有**，必须显式
+  `include=base_token,quote_token,dex` 才能拿到 symbol / name。
+
+## 为什么不去自己扫 factory 的 PairCreated
+
+试过，不可行：BSC 公共 RPC 对不带 address 的 `eth_getLogs` 连 200 个区块都回
+`-32005 limit exceeded`（200 / 500 / 1000 / 2000 全失败），Base 官方 RPC 直接 403。
+这条路要自建节点或者买付费 RPC，不值当。
+
+## 三层闸：什么叫「真·新报价代币」
+
+1. **主流计价资产白名单直接放过**（:data:`MAINSTREAM_QUOTE_TOKENS`）—— BNB / WBNB /
+   USDT / WSOL / USDC / WETH / USDG / HYPE。这些天天都在配对，报出来就是刷屏。
+2. **本地 ``quote_tokens`` 表里没有这个合约地址** —— 按**合约地址**判，绝不按 symbol
+   （SOL 上 `ANTHROPIC` 有好几个仿盘，symbol 一模一样）。
+3. **建池时间在窗口内**（:data:`QUOTE_TOKEN_NEW_WINDOW_SECONDS`，默认 24 小时）——
+   先看观察到的这个池子本身；再反查 `／tokens/{addr}/pools` 确认它作为**计价侧**的
+   最早建池时间也在窗口内。反查拿不到就退化成「按本地库判定」并标记 `verified=False`
+   （诚实标注，不假装核实过）。
+
+## 全量入库 + 少量弹窗
+
+BSC 实测 ≈228 池/小时，其中流动性中位数只有 $2,575、≥$5k 占 22%、≥$50k 占 5%。
+所以全部落库（`quote_tokens` + `quote_pools` 两张表，在 `.runtime-cache` 下独立的
+sqlite，不碰主库、不用 `AUTH_DB_LOCK`），只有少数强信号弹窗：
+
+* 新报价代币**首次出现** → 一条（要求池子已有流动性）；
+* 之后每个报价代币的**前 3 个**配对池各一条（要求流动性 ≥ $500）；
+* 第 4 个起只报建池流动性 ≥ $20k 的；
+* 每小时总量上限 :data:`QUOTE_MAX_PER_HOUR`，超出的只入库不弹。
+
+## 429 是常态
+
+GeckoTerminal 免费档大约 30 次/分钟，实测连着打四个链就会吃 429（`error_code: 429`）。
+所以：请求之间用 :class:`_Throttle` 强制间隔；吃到 429 就整体退避，并且**熔断反查**
+（:data:`QUOTE_VERIFY_COOLDOWN_SECONDS` 内不再做 `／tokens/{addr}/pools`，退化成按本地
+库判定）。抓取失败**不许伪装成空榜** —— 失败只记 :attr:`QuoteTokenMonitor.last_error`，
+本轮该链不判定、不设基线，下一轮重来。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping
+
+import requests
+
+#: GeckoTerminal 的 network id 与项目内部链代号**恰好一致**，所以不需要换算表；
+#: 留着这个字典是为了以后哪条链要改名时有个显式的对齐点。
+GT_NETWORKS: dict[str, str] = {
+    "bsc": "bsc",
+    "solana": "solana",
+    "robinhood": "robinhood",
+    "elysium": "elysium",
+}
+
+#: 盯这四条链（用户 2026-11-30 点名：「BSC，SOL，ROBINHOOD，ELYSIUM 都加上」）。
+QUOTE_TOKEN_CHAINS: tuple[str, ...] = ("bsc", "solana", "robinhood", "elysium")
+
+CHAIN_LABELS: dict[str, str] = {
+    "bsc": "BSC",
+    "solana": "Solana",
+    "robinhood": "Robinhood",
+    "elysium": "Elysium",
+}
+
+GT_API = "https://api.geckoterminal.com/api/v2"
+GT_HEADERS = {
+    "Accept": "application/vnd.api+json;version=20230203",
+    # 不带浏览器 UA 时偶发被挡；带上是零成本的保险。
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+}
+
+#: 原生币在 GeckoTerminal 里用全零地址或全 e 地址表示（Robinhood 两种都出现过）。
+NATIVE_PSEUDO = "0x0000000000000000000000000000000000000000"
+NATIVE_PSEUDO_E = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+#: 主流计价资产白名单。**地址全部实测取自 GT 的 `new_pools` 响应**，不是猜的：
+#: 一次 20 池的分布是 BSC 13×BNB + 5×WBNB + 2×USDT、Solana 20×SOL、
+#: Robinhood 10×native WETH + 7×`0x0bd7d308…` + 2×USDG + 1×`0xeeee…`、Elysium 19×HYPE
+#: + 1×WHYPE。命中即「不是新报价代币」，只入库不弹。
+MAINSTREAM_QUOTE_TOKENS: dict[str, dict[str, str]] = {
+    "bsc": {
+        NATIVE_PSEUDO: "BNB",
+        "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c": "WBNB",
+        "0x55d398326f99059ff775485246999027b3197955": "USDT",
+        "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d": "USDC",
+        "0xe9e7cea3dedca5984780bafc599bd69add087d56": "BUSD",
+        "0xc5f0f7b66764f6ec8c8dff7ba683102295e16409": "FDUSD",
+    },
+    "solana": {
+        "So11111111111111111111111111111111111111112": "SOL",
+        "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USDC",
+        "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": "USDT",
+    },
+    "robinhood": {
+        NATIVE_PSEUDO: "ETH",
+        NATIVE_PSEUDO_E: "ETH",
+        "0x0bd7d308f8e1639fab988df18a8011f41eacad73": "WETH",
+        "0x5fc5360d0400a0fd4f2af552add042d716f1d168": "USDG",
+    },
+    "elysium": {
+        NATIVE_PSEUDO: "HYPE",
+        "0xba876237b0f021a6c6d852d6c26e107997cc5e81": "WHYPE",
+    },
+}
+
+#: 轮询间隔（秒）。实测 BSC 每分钟约 3.8 个新池，而一页 20 个池子覆盖约 5 分钟 ——
+#: 60 秒一轮、BSC 取 2 页，覆盖率绰绰有余。
+QUOTE_TOKEN_POLL_SECONDS = max(30.0, float(
+    os.getenv("QUOTE_TOKEN_POLL_SECONDS", "60") or 60
+))
+
+#: 每轮每链取几页（一页 20 个池子）。BSC 出池最快（实测 ≈228 池/小时 ≈ 3.8 个/分钟），
+#: 一页 20 个池子覆盖约 5 分钟，60 秒一轮足够追上。**默认只取 1 页**：多取一页就多一次
+#: 请求，而 GT 免费档的漏桶比文档写的更紧（实测连打四次就可能 429）。
+QUOTE_TOKEN_PAGES: dict[str, int] = {
+    "bsc": max(1, min(5, int(os.getenv("QUOTE_TOKEN_PAGES_BSC", "1") or 1))),
+    "solana": max(1, min(5, int(os.getenv("QUOTE_TOKEN_PAGES_SOLANA", "1") or 1))),
+    "robinhood": max(1, min(5, int(os.getenv("QUOTE_TOKEN_PAGES_ROBINHOOD", "1") or 1))),
+    "elysium": max(1, min(5, int(os.getenv("QUOTE_TOKEN_PAGES_ELYSIUM", "1") or 1))),
+}
+
+#: 「新报价代币」的判定窗口（秒）。它作为计价侧的最早建池时间要落在这个窗口内。
+QUOTE_TOKEN_NEW_WINDOW_SECONDS = max(3600.0, float(
+    os.getenv("QUOTE_TOKEN_NEW_WINDOW_SECONDS", str(24 * 3600)) or 24 * 3600
+))
+
+#: 新报价代币第一次弹窗要求的最小建池流动性（USD）。$0 池子说明还没加流动性，
+#: 拿它做配对没有意义 —— 只入库（用户 2026-11-30 批准的口径）。
+QUOTE_TOKEN_MIN_LIQUIDITY_USD = max(0.0, float(
+    os.getenv("QUOTE_TOKEN_MIN_LIQUIDITY_USD", "200") or 200
+))
+
+#: 每个报价代币「前 N 个配对池各报一条」的 N。
+QUOTE_POOL_ALERT_FIRST_N = max(0, int(os.getenv("QUOTE_POOL_ALERT_FIRST_N", "3") or 3))
+
+#: 前 N 个配对池的流动性下限（USD）。
+QUOTE_POOL_MIN_LIQUIDITY_USD = max(0.0, float(
+    os.getenv("QUOTE_POOL_MIN_LIQUIDITY_USD", "500") or 500
+))
+
+#: 第 N+1 个起只报建池流动性 ≥ 这个数的池子。
+QUOTE_POOL_BIG_LIQUIDITY_USD = max(0.0, float(
+    os.getenv("QUOTE_POOL_BIG_LIQUIDITY_USD", "20000") or 20000
+))
+
+#: 池子建了这么久还没报就不报了（秒）。重启、补数据、GT 一次回一堆历史池时防炸。
+QUOTE_POOL_MAX_AGE_SECONDS = max(600.0, float(
+    os.getenv("QUOTE_POOL_MAX_AGE_SECONDS", str(6 * 3600)) or 6 * 3600
+))
+
+#: 每小时最多弹几条（安全阀）。超出的只入库。
+QUOTE_MAX_PER_HOUR = max(1, int(os.getenv("QUOTE_MAX_PER_HOUR", "12") or 12))
+
+#: 两次 GT 请求之间的最小间隔（秒）。免费档文档说 30 次/分钟，但**实测更紧**：
+#: 连续四次请求（4 条链各一页）就可能吃 429，所以按 4 秒一次（≈15 次/分钟）走，
+#: 一个 60 秒周期只花 4~7 次请求，留足余量。
+QUOTE_REQUEST_INTERVAL_SECONDS = max(0.5, float(
+    os.getenv("QUOTE_REQUEST_INTERVAL_SECONDS", "4.0") or 4.0
+))
+
+#: 某条链吃到 429 之后，它自己退避这么久（秒）。**只影响这一条链** ——
+#: 实测限流是按链算的，elysium 的配额明显比 bsc 紧，别让它把 bsc 一起拖慢。
+QUOTE_BACKOFF_SECONDS = max(10.0, float(
+    os.getenv("QUOTE_BACKOFF_SECONDS", "120") or 120
+))
+
+#: 反查 `/tokens/{addr}/pools` 的每轮预算（次）。这是**额外**请求，最容易吃 429。
+QUOTE_VERIFY_BUDGET_PER_CYCLE = max(0, int(
+    os.getenv("QUOTE_VERIFY_BUDGET_PER_CYCLE", "3") or 3
+))
+
+#: 吃到 429 之后，这么久以内熔断反查（秒）。
+QUOTE_VERIFY_COOLDOWN_SECONDS = max(0.0, float(
+    os.getenv("QUOTE_VERIFY_COOLDOWN_SECONDS", "600") or 600
+))
+
+#: 本地库保留多久的配对池记录（秒）。只是清理，不影响判定。
+QUOTE_POOL_RETENTION_SECONDS = max(86400.0, float(
+    os.getenv("QUOTE_POOL_RETENTION_SECONDS", str(14 * 86400)) or 14 * 86400
+))
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _text(value: Any, limit: int = 120) -> str:
+    return str(value or "").strip()[:limit]
+
+
+def _safe_float(value: Any) -> float | None:
+    try:
+        parsed = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed == parsed and parsed not in (float("inf"), float("-inf")) else None
+
+
+def _timestamp_ms(value: Any) -> int:
+    """GT 给的是 ISO8601（``2026-11-30T12:00:00Z``），也兼容秒/毫秒时间戳。"""
+    parsed = _safe_float(value)
+    if parsed is not None:
+        return int(parsed * 1000) if parsed < 10_000_000_000 else int(parsed)
+    text = str(value or "").strip()
+    if not text:
+        return 0
+    try:
+        return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+_EVM_ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
+_SOL_ADDRESS = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
+
+
+def quote_identity(chain: Any, address: Any) -> str:
+    """报价代币的身份：EVM 一律小写，**Solana base58 原样**（小写就是另一个 mint）。
+
+    返回 "" 表示这个地址没法当身份用（格式不认识），调用方应当跳过该行。
+    """
+    text = _text(address, 120)
+    if not text:
+        return ""
+    chain_key = _text(chain, 20).strip().lower()
+    if text.lower().startswith("0x"):
+        return text.lower() if _EVM_ADDRESS.match(text) else ""
+    if chain_key == "solana" and _SOL_ADDRESS.match(text):
+        return text
+    return ""
+
+
+def mainstream_quote_label(chain: Any, address: Any) -> str:
+    """命中主流计价资产白名单时返回展示名（``WBNB`` / ``USDG`` …），否则 ""。"""
+    identity = quote_identity(chain, address)
+    if not identity:
+        return ""
+    table = MAINSTREAM_QUOTE_TOKENS.get(_text(chain, 20).strip().lower()) or {}
+    return table.get(identity, "")
+
+
+def _token_address_from_id(raw_id: Any, chain: str) -> str:
+    """GT 的 token id 形如 ``bsc_0xbb4c…`` / ``solana_So111…``，前缀要剥掉。"""
+    text = _text(raw_id, 120)
+    prefix = f"{_text(chain, 20).strip().lower()}_"
+    if prefix and text.lower().startswith(prefix):
+        text = text[len(prefix):]
+    return quote_identity(chain, text)
+
+
+def _dex_label(attributes: Mapping[str, Any], relationships: Mapping[str, Any], chain: str) -> str:
+    """DEX 展示名：优先 ``attributes.dex_id``，其次 ``relationships.dex.data.id``。"""
+    raw = _text(attributes.get("dex_id"), 60)
+    if not raw:
+        relation = relationships.get("dex") if isinstance(relationships.get("dex"), Mapping) else {}
+        data = relation.get("data") if isinstance(relation.get("data"), Mapping) else {}
+        raw = _text(data.get("id"), 60)
+    prefix = f"{chain}_"
+    if raw.lower().startswith(prefix.lower()):
+        raw = raw[len(prefix):]
+    return raw.replace("-", " ").replace("_", " ").strip()[:40]
+
+
+def normalize_new_pool_rows(
+    payload: Any,
+    chain: Any,
+    *,
+    observed_at: int | None = None,
+) -> list[dict[str, Any]]:
+    """把 GT 的一页 ``new_pools`` 归一化成「池子 + 计价侧 + 标的侧」的扁平事实。
+
+    只保留能确认真实身份的池子（池地址与计价侧地址都过校验）。返回的每一行都是
+    **不可变事实**：调用方只读、不修改。
+    """
+    chain_key = _text(chain, 20).strip().lower()
+    if chain_key not in GT_NETWORKS:
+        return []
+    observed = int(observed_at or _now_ms())
+    included_rows = payload.get("included") if isinstance(payload, Mapping) else []
+    included = {
+        str(row.get("id")): row
+        for row in (included_rows if isinstance(included_rows, list) else [])
+        if isinstance(row, Mapping) and row.get("id")
+    }
+    data_rows = payload.get("data") if isinstance(payload, Mapping) else []
+    rows: list[dict[str, Any]] = []
+    for item in data_rows if isinstance(data_rows, list) else []:
+        if not isinstance(item, Mapping):
+            continue
+        attributes = item.get("attributes") if isinstance(item.get("attributes"), Mapping) else {}
+        relationships = item.get("relationships") if isinstance(item.get("relationships"), Mapping) else {}
+
+        def side(name: str) -> dict[str, str]:
+            relation = relationships.get(name) if isinstance(relationships.get(name), Mapping) else {}
+            data = relation.get("data") if isinstance(relation.get("data"), Mapping) else {}
+            token_id = _text(data.get("id"), 120)
+            token_row = included.get(token_id) if isinstance(included.get(token_id), Mapping) else {}
+            token_attr = token_row.get("attributes") if isinstance(token_row.get("attributes"), Mapping) else {}
+            address = _token_address_from_id(token_id, chain_key)
+            symbol = _text(token_attr.get("symbol"), 40).upper()
+            display = _text(token_attr.get("name"), 120)
+            if not symbol:
+                # 铸币常常没 name/symbol，退回池名的一侧（``XXX / YYY``）。
+                parts = [part.strip() for part in _text(attributes.get("name"), 120).split("/")]
+                position = 0 if name == "base_token" else 1
+                symbol = _text(parts[position] if len(parts) > position else "", 40).upper()
+            return {"address": address, "symbol": symbol, "name": display or symbol}
+
+        pool_address = quote_identity(chain_key, attributes.get("address"))
+        if not pool_address:
+            continue
+        base = side("base_token")
+        quote = side("quote_token")
+        if not quote["address"]:
+            continue
+        liquidity = _safe_float(attributes.get("reserve_in_usd")) or 0.0
+        rows.append(
+            {
+                "chain": chain_key,
+                "pool": pool_address,
+                "poolName": _text(attributes.get("name"), 120) or f"{base['symbol']}/{quote['symbol']}",
+                "dex": _dex_label(attributes, relationships, chain_key),
+                "createdAt": _timestamp_ms(attributes.get("pool_created_at")),
+                "liquidityUsd": liquidity,
+                "base": base,
+                "quote": quote,
+                "observedAt": observed,
+            }
+        )
+    return rows
+
+
+class _Throttle:
+    """请求间隔 + 429 退避。
+
+    **独立的一把锁**，绝不和别的监控共用（项目铁律：锁序不可倒挂）。取不到就等，
+    因为这里等的只是自己这条线，不牵动 HTTP 线程。
+    """
+
+    def __init__(self, interval: float) -> None:
+        self.interval = max(0.0, float(interval))
+        self.lock = threading.Lock()
+        self.next_at = 0.0
+        self.penalized_until = 0.0
+
+    def wait(self) -> None:
+        with self.lock:
+            now = time.monotonic()
+            start = max(self.next_at, self.penalized_until)
+            delay = start - now
+            self.next_at = max(now, start) + self.interval
+        if delay > 0:
+            time.sleep(min(delay, 120.0))
+
+    def penalize(self, seconds: float) -> None:
+        with self.lock:
+            self.penalized_until = max(self.penalized_until, time.monotonic() + max(0.0, seconds))
+
+
+class _RateLimited(RuntimeError):
+    """上游回 429。单独一类，调用方要区别对待（退避 + 熔断反查）。"""
+
+
+class QuoteTokenStore:
+    """独立的 sqlite：``quote_tokens``（报价代币）+ ``quote_pools``（配对底池）。
+
+    **不碰主库** ``xingyunshe_auth.db`` —— 省掉 ``AUTH_DB_LOCK`` 那套锁序纪律，
+    也避免和 12 路行情抓取抢锁。
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        with self.lock:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS quote_tokens (
+                    chain                   TEXT NOT NULL,
+                    address                 TEXT NOT NULL,
+                    symbol                  TEXT NOT NULL DEFAULT '',
+                    name                    TEXT NOT NULL DEFAULT '',
+                    first_pool              TEXT NOT NULL DEFAULT '',
+                    first_pool_name         TEXT NOT NULL DEFAULT '',
+                    first_dex               TEXT NOT NULL DEFAULT '',
+                    first_pool_created_at   INTEGER NOT NULL DEFAULT 0,
+                    first_liquidity_usd     REAL NOT NULL DEFAULT 0,
+                    first_seen_at           INTEGER NOT NULL DEFAULT 0,
+                    status                  TEXT NOT NULL DEFAULT 'new',
+                    verified                INTEGER NOT NULL DEFAULT 0,
+                    alerted_at              INTEGER NOT NULL DEFAULT 0,
+                    pool_count              INTEGER NOT NULL DEFAULT 0,
+                    alerted_pools           INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (chain, address)
+                );
+                CREATE TABLE IF NOT EXISTS quote_pools (
+                    chain           TEXT NOT NULL,
+                    pool            TEXT NOT NULL,
+                    pool_name       TEXT NOT NULL DEFAULT '',
+                    dex             TEXT NOT NULL DEFAULT '',
+                    quote_address   TEXT NOT NULL DEFAULT '',
+                    quote_symbol    TEXT NOT NULL DEFAULT '',
+                    base_address    TEXT NOT NULL DEFAULT '',
+                    base_symbol     TEXT NOT NULL DEFAULT '',
+                    liquidity_usd   REAL NOT NULL DEFAULT 0,
+                    created_at      INTEGER NOT NULL DEFAULT 0,
+                    seen_at         INTEGER NOT NULL DEFAULT 0,
+                    alerted_at      INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (chain, pool)
+                );
+                CREATE INDEX IF NOT EXISTS idx_quote_pools_quote
+                    ON quote_pools(chain, quote_address, created_at);
+                CREATE INDEX IF NOT EXISTS idx_quote_pools_alert
+                    ON quote_pools(alerted_at);
+                CREATE TABLE IF NOT EXISTS settings (
+                    key     TEXT PRIMARY KEY,
+                    value   TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+            self.conn.commit()
+
+    # -- 设置 ----------------------------------------------------------
+    def setting(self, key: str, default: str = "") -> str:
+        with self.lock:
+            row = self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+            self.conn.commit()
+
+    # -- 报价代币 ------------------------------------------------------
+    def quote_row(self, chain: str, address: str) -> dict[str, Any] | None:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT * FROM quote_tokens WHERE chain = ? AND address = ?",
+                (chain, address),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def upsert_quote(
+        self,
+        row: Mapping[str, Any],
+        *,
+        status: str,
+        verified: bool,
+        alerted_at: int = 0,
+    ) -> None:
+        """登记一个报价代币。已存在时**只补可更新的字段**，不覆盖首次事实。"""
+        quote = row.get("quote") if isinstance(row.get("quote"), Mapping) else {}
+        with self.lock:
+            self.conn.execute(
+                """
+                INSERT INTO quote_tokens (
+                    chain, address, symbol, name, first_pool, first_pool_name, first_dex,
+                    first_pool_created_at, first_liquidity_usd, first_seen_at,
+                    status, verified, alerted_at, pool_count, alerted_pools
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                ON CONFLICT(chain, address) DO UPDATE SET
+                    symbol = CASE WHEN quote_tokens.symbol = '' THEN excluded.symbol
+                                  ELSE quote_tokens.symbol END,
+                    name = CASE WHEN quote_tokens.name = '' THEN excluded.name
+                                ELSE quote_tokens.name END,
+                    pool_count = quote_tokens.pool_count + 1
+                """,
+                (
+                    _text(row.get("chain"), 20),
+                    _text(quote.get("address"), 120),
+                    _text(quote.get("symbol"), 40),
+                    _text(quote.get("name"), 120),
+                    _text(row.get("pool"), 120),
+                    _text(row.get("poolName"), 120),
+                    _text(row.get("dex"), 40),
+                    int(row.get("createdAt") or 0),
+                    float(row.get("liquidityUsd") or 0.0),
+                    int(row.get("observedAt") or _now_ms()),
+                    status,
+                    1 if verified else 0,
+                    int(alerted_at or 0),
+                    1 if alerted_at else 0,
+                ),
+            )
+            self.conn.commit()
+
+    def bump_quote_pool(self, chain: str, address: str) -> None:
+        with self.lock:
+            self.conn.execute(
+                "UPDATE quote_tokens SET pool_count = pool_count + 1 "
+                "WHERE chain = ? AND address = ?",
+                (chain, address),
+            )
+            self.conn.commit()
+
+    def mark_quote_alerted(self, chain: str, address: str, when_ms: int) -> None:
+        with self.lock:
+            self.conn.execute(
+                "UPDATE quote_tokens SET alerted_at = ?, alerted_pools = alerted_pools + 1 "
+                "WHERE chain = ? AND address = ?",
+                (int(when_ms), chain, address),
+            )
+            self.conn.commit()
+
+    def count_alerted_pools(self, chain: str, address: str) -> int:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM quote_pools "
+                "WHERE chain = ? AND quote_address = ? AND alerted_at > 0",
+                (chain, address),
+            ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def list_quotes(self, *, chain: str = "", limit: int = 60) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM quote_tokens"
+        params: list[Any] = []
+        if chain:
+            sql += " WHERE chain = ?"
+            params.append(chain)
+        sql += " ORDER BY first_seen_at DESC LIMIT ?"
+        params.append(max(1, min(500, int(limit))))
+        with self.lock:
+            rows = self.conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    # -- 配对底池 ------------------------------------------------------
+    def insert_pool(self, row: Mapping[str, Any], *, alerted_at: int = 0) -> bool:
+        """插一条池子记录。返回 True 表示**这次是新插入**（之前没见过）。"""
+        base = row.get("base") if isinstance(row.get("base"), Mapping) else {}
+        quote = row.get("quote") if isinstance(row.get("quote"), Mapping) else {}
+        with self.lock:
+            cursor = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO quote_pools (
+                    chain, pool, pool_name, dex, quote_address, quote_symbol,
+                    base_address, base_symbol, liquidity_usd, created_at, seen_at, alerted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _text(row.get("chain"), 20),
+                    _text(row.get("pool"), 120),
+                    _text(row.get("poolName"), 120),
+                    _text(row.get("dex"), 40),
+                    _text(quote.get("address"), 120),
+                    _text(quote.get("symbol"), 40),
+                    _text(base.get("address"), 120),
+                    _text(base.get("symbol"), 40),
+                    float(row.get("liquidityUsd") or 0.0),
+                    int(row.get("createdAt") or 0),
+                    int(row.get("observedAt") or _now_ms()),
+                    int(alerted_at or 0),
+                ),
+            )
+            self.conn.commit()
+        return bool(cursor.rowcount)
+
+    def seen_pool(self, chain: str, pool: str) -> bool:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM quote_pools WHERE chain = ? AND pool = ?", (chain, pool)
+            ).fetchone()
+        return bool(row)
+
+    def popped_since(self, since_ms: int) -> int:
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM quote_pools WHERE alerted_at >= ?", (int(since_ms),)
+            ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def recent_pools(self, *, limit: int = 40) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT * FROM quote_pools ORDER BY seen_at DESC LIMIT ?",
+                (max(1, min(500, int(limit))),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def prune(self, before_ms: int) -> int:
+        with self.lock:
+            cursor = self.conn.execute(
+                "DELETE FROM quote_pools WHERE created_at > 0 AND created_at < ? AND alerted_at = 0",
+                (int(before_ms),),
+            )
+            self.conn.commit()
+        return int(cursor.rowcount or 0)
+
+    def close(self) -> None:
+        with self.lock:
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _pick_url(value: Any) -> str:
+    """GT 的 ``links.next`` 有时是相对路径。"""
+    text = _text(value, 300)
+    if not text:
+        return ""
+    if text.startswith("http"):
+        return text
+    return f"https://api.geckoterminal.com{text}" if text.startswith("/") else ""
+
+
+class QuoteTokenMonitor:
+    """轮询四条链的新池，发现「新报价代币 / 新配对池」就回调（排版在 ``server.py``）。"""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        chains: Iterable[str] | None = None,
+        fetcher: Callable[[str], list[dict[str, Any]]] | None = None,
+        pool_lookup: Callable[[str, str], int | None] | None = None,
+        session: Any = None,
+    ) -> None:
+        self.store = QuoteTokenStore(path)
+        self.chains: tuple[str, ...] = tuple(chains or QUOTE_TOKEN_CHAINS)
+        # ``fetcher`` / ``pool_lookup`` 只给测试注入；生产走真实 GT 请求。
+        self.fetcher = fetcher
+        self.pool_lookup = pool_lookup
+        self.session = session
+        self.alert_callback: Callable[[dict[str, Any]], Any] | None = None
+        self.poll_seconds = QUOTE_TOKEN_POLL_SECONDS
+        self.throttle = _Throttle(QUOTE_REQUEST_INTERVAL_SECONDS)
+        self.stop_event = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.lock = threading.RLock()
+        # 一轮只允许一个线程跑（后台轮询 + 手动刷新会撞）。try-lock：撞上就放弃这一轮。
+        self._cycle_lock = threading.Lock()
+        self.last_error = ""
+        self.last_poll_at = 0
+        self.last_cycle_finished_at = 0
+        self.last_cycle_alerted = 0
+        #: 每链的失败原因（成功即清空）。**失败绝不写成空榜**。
+        self.chain_errors: dict[str, str] = {}
+        #: 每链最近一次成功取数的时刻（毫秒）。
+        self.chain_last_ok_at: dict[str, int] = {}
+        #: 每链自己的退避截止时刻（monotonic 秒）。实测 GT 的 429 是**按链**发生的，
+        #: 一条链被限流不该连坐其他三条。
+        self.chain_backoff_until: dict[str, float] = {}
+        #: 还没跑过一轮基线判定的链 —— 首轮只建基线，不弹窗。
+        self._pending_baseline: set[str] = {
+            chain for chain in self.chains
+            if self.store.setting(f"baseline:{chain}", "0") != "1"
+        }
+        self._verify_budget = 0
+        self._verify_breaker_until = 0.0
+        self._last_prune_at = 0.0
+        #: 轮转起点。链的顺序每轮转一格 —— 万一某条链总在「配额用完的位置」，
+        #: 固定顺序会让它永远吃不到；轮转保证四条链机会均等。
+        self._rotation = 0
+
+    # -- 回调 / 开关 ---------------------------------------------------
+    def set_alert_callback(self, callback: Callable[[dict[str, Any]], Any] | None) -> None:
+        self.alert_callback = callback
+
+    def alerts_enabled(self) -> bool:
+        return self.store.setting("alerts_enabled", "1") != "0"
+
+    def set_alerts_enabled(self, enabled: bool) -> None:
+        self.store.set_setting("alerts_enabled", "1" if enabled else "0")
+
+    # -- 取数 ----------------------------------------------------------
+    def _client(self) -> Any:
+        if self.session is None:
+            self.session = requests.Session()
+            # 项目铁律：外网抓取一律 trust_env=True（系统代理在 Clash 上才通）。
+            self.session.trust_env = True
+        return self.session
+
+    def _get(self, url: str, *, params: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
+        self.throttle.wait()
+        try:
+            response = self._client().get(url, params=dict(params or {}), headers=GT_HEADERS, timeout=20)
+        except (requests.RequestException, TimeoutError) as exc:
+            raise RuntimeError(f"{type(exc).__name__}: {str(exc)[:140]}") from exc
+        if response.status_code == 429:
+            # 429 是**套餐漏桶**，重试只会加倍惩罚。这里只抛出，退避交给调用方按链记
+            # （实测限流是**按链**算的：bsc / robinhood 连着打十次都 200，而 elysium
+            # 三十六秒里第二次就 429 —— 全局罚一次会把好好的链一起拖死）。
+            raise _RateLimited("GeckoTerminal 429 rate limit")
+        if response.status_code != 200:
+            raise RuntimeError(f"HTTP {response.status_code}: {response.text[:140]}")
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise RuntimeError(f"invalid JSON: {str(exc)[:100]}") from exc
+
+    def _fetch_chain(self, chain: str) -> list[dict[str, Any]]:
+        """取一链的新池。翻页遇到「整页都见过」就停 —— 省请求也省 429。"""
+        if self.fetcher is not None:
+            return list(self.fetcher(chain) or [])
+        network = GT_NETWORKS.get(chain, chain)
+        pages = QUOTE_TOKEN_PAGES.get(chain, 1)
+        rows: list[dict[str, Any]] = []
+        for page in range(1, pages + 1):
+            payload = self._get(
+                f"{GT_API}/networks/{network}/new_pools",
+                params={"page": page, "include": "base_token,quote_token,dex"},
+            )
+            batch = normalize_new_pool_rows(payload, chain)
+            rows.extend(batch)
+            if not batch:
+                break
+            # 整页都是见过的池子 → `new_pools` 是新→旧排序，后面几页只会更旧，不用再翻。
+            # 这是 429 的主要省钱点：稳态下每轮每链只花 1 次请求。
+            if all(self.store.seen_pool(chain, row["pool"]) for row in batch):
+                break
+        return rows
+
+    def _lookup_earliest_quote_pool_ms(self, chain: str, address: str) -> int | None:
+        """反查该代币历史上**作为计价侧**的最早建池时间（毫秒）。
+
+        返回 ``None`` 表示「查不到 / 现在不该查」（预算用完、熔断中、请求失败）。
+        调用方必须把 ``None`` 当成「未核实」，绝不能当成「很新」。
+        """
+        if self._verify_budget <= 0:
+            return None
+        if time.monotonic() < self._verify_breaker_until:
+            return None
+        if self.pool_lookup is not None:
+            self._verify_budget -= 1
+            try:
+                return self.pool_lookup(chain, address)
+            except Exception:
+                return None
+        network = GT_NETWORKS.get(chain, chain)
+        self._verify_budget -= 1
+        try:
+            payload = self._get(
+                f"{GT_API}/networks/{network}/tokens/{address}/pools",
+                params={"page": 1},
+            )
+        except _RateLimited:
+            # 反查自己吃到 429 → 熔断一段时间，别把配额全烧在这上面。
+            self._verify_breaker_until = time.monotonic() + QUOTE_VERIFY_COOLDOWN_SECONDS
+            return None
+        except Exception:
+            return None
+        earliest = 0
+        data_rows = payload.get("data") if isinstance(payload, Mapping) else []
+        for item in data_rows if isinstance(data_rows, list) else []:
+            if not isinstance(item, Mapping):
+                continue
+            relationships = item.get("relationships") if isinstance(item.get("relationships"), Mapping) else {}
+            relation = relationships.get("quote_token") if isinstance(relationships.get("quote_token"), Mapping) else {}
+            data = relation.get("data") if isinstance(relation.get("data"), Mapping) else {}
+            side_address = _token_address_from_id(data.get("id"), chain)
+            if not side_address or side_address != address:
+                continue
+            attributes = item.get("attributes") if isinstance(item.get("attributes"), Mapping) else {}
+            created = _timestamp_ms(attributes.get("pool_created_at"))
+            if created and (not earliest or created < earliest):
+                earliest = created
+        return earliest or None
+
+    # -- 判定 ----------------------------------------------------------
+    def _classify_new_quote(self, chain: str, row: Mapping[str, Any], now_ms: int) -> tuple[str, bool]:
+        """新报价代币的三层闸，返回 ``(status, verified)``，status ∈ {new, legacy}。"""
+        window_ms = int(QUOTE_TOKEN_NEW_WINDOW_SECONDS * 1000)
+        created = int(row.get("createdAt") or 0)
+        if created and now_ms - created > window_ms:
+            # 池子自己都老过窗口了 —— 这不是「刚出现的报价代币」，是补数据。
+            return ("legacy", True)
+        address = _text((row.get("quote") or {}).get("address"), 120)
+        earliest = self._lookup_earliest_quote_pool_ms(chain, address)
+        if earliest is None:
+            return ("new", False)
+        if now_ms - earliest > window_ms:
+            return ("legacy", True)
+        return ("new", True)
+
+    @staticmethod
+    def _quote_context(row: Mapping[str, Any], now_ms: int, *, verified: bool) -> dict[str, Any]:
+        base = row.get("base") if isinstance(row.get("base"), Mapping) else {}
+        quote = row.get("quote") if isinstance(row.get("quote"), Mapping) else {}
+        return {
+            "kind": "new-quote",
+            "chain": _text(row.get("chain"), 20),
+            "pool": _text(row.get("pool"), 120),
+            "poolName": _text(row.get("poolName"), 120),
+            "dex": _text(row.get("dex"), 40),
+            "liquidityUsd": float(row.get("liquidityUsd") or 0.0),
+            "createdAt": int(row.get("createdAt") or 0),
+            "detectedAt": int(now_ms),
+            "verified": bool(verified),
+            "quoteAddress": _text(quote.get("address"), 120),
+            "quoteSymbol": _text(quote.get("symbol"), 40),
+            "quoteName": _text(quote.get("name"), 120),
+            "baseAddress": _text(base.get("address"), 120),
+            "baseSymbol": _text(base.get("symbol"), 40),
+        }
+
+    @staticmethod
+    def _pool_context(row: Mapping[str, Any], now_ms: int, *, pair_index: int) -> dict[str, Any]:
+        context = QuoteTokenMonitor._quote_context(row, now_ms, verified=True)
+        context["kind"] = "new-pool"
+        context["pairIndex"] = int(pair_index)
+        return context
+
+    def _observe(self, chain: str, row: Mapping[str, Any], now_ms: int, *, budget_left: int) -> dict[str, Any] | None:
+        """判一个池子，返回要弹的 context（不要弹就返回 None）。"""
+        quote = row.get("quote") if isinstance(row.get("quote"), Mapping) else {}
+        quote_address = _text(quote.get("address"), 120)
+        pool = _text(row.get("pool"), 120)
+        if not quote_address or not pool:
+            return None
+        baseline = chain in self._pending_baseline
+        # ① 主流计价资产：天天都在配，报出来就是刷屏。只入库，连弹窗判定都不走。
+        if mainstream_quote_label(chain, quote_address):
+            self.store.insert_pool(row)
+            return None
+
+        known = self.store.quote_row(chain, quote_address)
+        if known is None:
+            liquidity = float(row.get("liquidityUsd") or 0.0)
+            if baseline:
+                # 首轮基线：**只入库，不判定、不反查、不弹窗**。否则一启动就把当前
+                # new_pools 里的几百个报价代币全当成「新出现的」炸出来。
+                self.store.upsert_quote(row, status="baseline", verified=False)
+                self.store.insert_pool(row)
+                return None
+            status, verified = self._classify_new_quote(chain, row, now_ms)
+            should_alert = (
+                status == "new"
+                and liquidity >= QUOTE_TOKEN_MIN_LIQUIDITY_USD
+                and budget_left > 0
+            )
+            self.store.upsert_quote(
+                row,
+                status=status,
+                verified=verified,
+                alerted_at=now_ms if should_alert else 0,
+            )
+            self.store.insert_pool(row, alerted_at=now_ms if should_alert else 0)
+            if not should_alert:
+                return None
+            return self._quote_context(row, now_ms, verified=verified)
+
+        # ② 已知报价代币 → 池级。池子本身早就见过就什么都不做。
+        if self.store.seen_pool(chain, pool):
+            return None
+        liquidity = float(row.get("liquidityUsd") or 0.0)
+        created = int(row.get("createdAt") or 0)
+        too_old = bool(created) and now_ms - created > int(QUOTE_POOL_MAX_AGE_SECONDS * 1000)
+        known_status = _text(known.get("status"), 20) or "new"
+        if known_status == "new" and int(known.get("alerted_at") or 0) <= 0:
+            # 之前判成「新报价代币」，但当轮流动性不够 / 预算用完，所以**还没报过**。
+            # 这一次要补的是「新报价代币」那条，不能降级成「第 n 个配对池」——
+            # 否则用户会看到「XXX 第 1 个配对池」，却从来没有被告知 XXX 是个新计价单位。
+            if not too_old and liquidity >= QUOTE_TOKEN_MIN_LIQUIDITY_USD and budget_left > 0:
+                self.store.insert_pool(row, alerted_at=now_ms)
+                self.store.mark_quote_alerted(chain, quote_address, now_ms)
+                return self._quote_context(row, now_ms, verified=bool(known.get("verified")))
+            self.store.insert_pool(row)
+            self.store.bump_quote_pool(chain, quote_address)
+            return None
+        if too_old:
+            self.store.insert_pool(row)
+            self.store.bump_quote_pool(chain, quote_address)
+            return None
+        alerted_pools = self.store.count_alerted_pools(chain, quote_address)
+        if alerted_pools < QUOTE_POOL_ALERT_FIRST_N:
+            threshold = QUOTE_POOL_MIN_LIQUIDITY_USD
+        else:
+            threshold = QUOTE_POOL_BIG_LIQUIDITY_USD
+        if liquidity < threshold or budget_left <= 0:
+            self.store.insert_pool(row)
+            self.store.bump_quote_pool(chain, quote_address)
+            return None
+        self.store.insert_pool(row, alerted_at=now_ms)
+        self.store.mark_quote_alerted(chain, quote_address, now_ms)
+        return self._pool_context(row, now_ms, pair_index=alerted_pools + 1)
+
+    # -- 主循环 --------------------------------------------------------
+    def poll_once(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        if not self._cycle_lock.acquire(blocking=False):
+            return []
+        try:
+            return self._poll_locked(now=now)
+        finally:
+            self._cycle_lock.release()
+
+    def _poll_locked(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        now_ms = int((now if now is not None else time.time()) * 1000)
+        self.last_poll_at = now_ms // 1000
+        self._verify_budget = QUOTE_VERIFY_BUDGET_PER_CYCLE
+        contexts: list[dict[str, Any]] = []
+        errors: list[str] = []
+        popped_this_hour = self.store.popped_since(now_ms - 3_600_000)
+        budget_left = max(0, QUOTE_MAX_PER_HOUR - popped_this_hour)
+
+        chain_order = list(self.chains)
+        if chain_order:
+            shift = self._rotation % len(chain_order)
+            chain_order = chain_order[shift:] + chain_order[:shift]
+            self._rotation += 1
+
+        for chain in chain_order:
+            if time.monotonic() < self.chain_backoff_until.get(chain, 0.0):
+                # 这条链还在自己的退避期里 —— 跳过，**不是**「今天没有新池」。
+                errors.append(f"{chain}: 退避中")
+                continue
+            try:
+                rows = self._fetch_chain(chain)
+            except _RateLimited as exc:
+                # 实测 GT 的 429 是按链发生的（bsc / robinhood 连打十次都 200，elysium
+                # 三十六秒里第二次就 429），所以只罚这一条链，其他三条照跑。
+                self.chain_errors[chain] = str(exc)
+                self.chain_backoff_until[chain] = time.monotonic() + QUOTE_BACKOFF_SECONDS
+                errors.append(f"{chain}: {exc}")
+                continue
+            except Exception as exc:
+                self.chain_errors[chain] = f"{type(exc).__name__}: {str(exc)[:160]}"
+                self.chain_backoff_until[chain] = time.monotonic() + QUOTE_BACKOFF_SECONDS / 3
+                errors.append(f"{chain}: {self.chain_errors[chain]}")
+                continue
+            self.chain_errors.pop(chain, None)
+            self.chain_backoff_until.pop(chain, None)
+            self.chain_last_ok_at[chain] = now_ms
+            for row in rows:
+                try:
+                    context = self._observe(chain, row, now_ms, budget_left=budget_left)
+                except Exception as exc:  # 单个池子出问题不拖垮整链
+                    errors.append(f"{chain}/{_text(row.get('pool'), 30)}: {type(exc).__name__}: {str(exc)[:120]}")
+                    continue
+                if not context:
+                    continue
+                contexts.append(context)
+                budget_left -= 1
+            # 这一轮成功跑完才算建立基线 —— 中途抛异常的那几轮会让首轮看起来「全是新币」。
+            if chain in self._pending_baseline:
+                self._pending_baseline.discard(chain)
+                self.store.set_setting(f"baseline:{chain}", "1")
+
+        self.last_cycle_finished_at = now_ms
+        self.last_cycle_alerted = len(contexts)
+        self.last_error = " | ".join(errors)[:600]
+
+        if time.monotonic() - self._last_prune_at > 3600:
+            self._last_prune_at = time.monotonic()
+            try:
+                self.store.prune(now_ms - int(QUOTE_POOL_RETENTION_SECONDS * 1000))
+            except Exception:
+                pass
+
+        callback = self.alert_callback
+        if callback:
+            for context in contexts:
+                try:
+                    callback(context)
+                except Exception as exc:
+                    self.last_error = f"callback: {type(exc).__name__}: {str(exc)[:160]}"
+        return contexts
+
+    # -- 线程 ----------------------------------------------------------
+    def start(self) -> None:
+        if self.thread and self.thread.is_alive():
+            return
+        self.stop_event.clear()
+        self.thread = threading.Thread(target=self._worker, name="quote-token-monitor", daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def _worker(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.poll_once()
+            except Exception as exc:  # 线程不能死
+                self.last_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+            # 429 退避时下一轮自然被 throttle 拖住，不必额外睡。
+            self.stop_event.wait(self.poll_seconds)
+
+    def close(self) -> None:
+        self.stop()
+        self.store.close()
+
+    # -- 诊断 ----------------------------------------------------------
+    def status(self) -> dict[str, Any]:
+        baseline = {chain: chain not in self._pending_baseline for chain in self.chains}
+        return {
+            "ok": True,
+            "chains": list(self.chains),
+            "alertsEnabled": self.alerts_enabled(),
+            "pollSeconds": self.poll_seconds,
+            "newWindowSeconds": int(QUOTE_TOKEN_NEW_WINDOW_SECONDS),
+            "maxPerHour": QUOTE_MAX_PER_HOUR,
+            "lastPollAt": self.last_poll_at * 1000,
+            "lastCycleFinishedAt": self.last_cycle_finished_at,
+            "lastCycleAlerted": self.last_cycle_alerted,
+            "lastError": self.last_error,
+            "chainErrors": dict(self.chain_errors),
+            "chainLastOkAt": dict(self.chain_last_ok_at),
+            "chainBackoffSeconds": {
+                chain: max(0, int(until - time.monotonic()))
+                for chain, until in self.chain_backoff_until.items()
+                if until > time.monotonic()
+            },
+            "baselineDone": baseline,
+            "verifyBreakerSeconds": max(0, int(self._verify_breaker_until - time.monotonic())),
+            "quotes": self.store.list_quotes(limit=40),
+            "recentPools": self.store.recent_pools(limit=40),
+        }
+
+    def payload(self) -> dict[str, Any]:
+        """给 ``/api/quote-token-monitor`` 的快照。"""
+        return self.status()
+
+
+def dumps_status(status: Mapping[str, Any]) -> str:
+    return json.dumps(status, ensure_ascii=False, indent=1, default=str)
