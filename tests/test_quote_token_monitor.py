@@ -70,7 +70,9 @@ def make_monitor(rows_by_chain, *, lookup=None, chains=("bsc",), directory=None)
         _Path(tmp.name) / "quote.sqlite",
         chains=chains,
         fetcher=lambda chain: list(rows_by_chain.get(chain) or []),
-        pool_lookup=lookup or (lambda chain, address: None),
+        # 默认反查回答「它就是现在才第一次当计价侧」。真实的 429 熔断由
+        # ``lookup=None`` 那条用例单独验（那时必须**不弹**）。
+        pool_lookup=lookup or (lambda chain, address: NOW_MS),
     )
     return monitor, tmp
 
@@ -126,14 +128,28 @@ class NormalizeTests(unittest.TestCase):
 
 
 class DecisionTests(unittest.TestCase):
-    def test_first_cycle_is_baseline_only(self):
+    def test_first_cycle_does_not_swallow_recent_quote_token(self):
+        """首轮也照报 —— 没有「基线静默」这回事。
+
+        2026-12-01 的一天：`MINIMAXB` 13:59 第一次被当成计价侧（`马嘉祺 / MINIMAXB`），
+        服务 15:18 才起，旧逻辑的「首轮基线」把它整批吞了，用户对着 GMGN 截图问
+        「我要的是报价代币，比如这里的 MINIMAXB」。
+        """
         monitor, tmp = make_monitor({"bsc": [pool()]})
         with tmp:
+            hits = monitor.poll_once()
+            self.assertEqual([hit["kind"] for hit in hits], ["new-quote"])
+            self.assertEqual(monitor.store.quote_row("bsc", QUOTE)["status"], "new")
+            monitor.close()
+
+    def test_first_cycle_still_rejects_old_quote_token(self):
+        # 首轮同样要过三层闸：反查说它一个月前就当过计价侧 → 不报。
+        monitor, tmp = make_monitor(
+            {"bsc": [pool()]}, lookup=lambda chain, address: NOW_MS - 30 * 86400 * 1000
+        )
+        with tmp:
             self.assertEqual(monitor.poll_once(), [])
-            self.assertEqual(monitor.store.setting("baseline:bsc"), "1")
-            row = monitor.store.quote_row("bsc", QUOTE)
-            self.assertEqual(row["status"], "baseline")
-            self.assertEqual(row["alerted_at"], 0)
+            self.assertEqual(monitor.store.quote_row("bsc", QUOTE)["status"], "legacy")
             monitor.close()
 
     def test_mainstream_quote_never_enters_quote_table(self):
@@ -145,9 +161,11 @@ class DecisionTests(unittest.TestCase):
             monitor.close()
 
     def test_new_quote_token_alerts_once_then_first_three_pools(self):
+        # 配对池弹窗默认是**关**的（用户只要「新报价代币」），这条用例专门验那套阈值，
+        # 所以显式打开。
         monitor, tmp = make_monitor({"bsc": []})
         with tmp:
-            monitor.poll_once()  # 建基线
+            monitor.set_pool_alerts_enabled(True)
             events = []
             monitor.set_alert_callback(events.append)
 
@@ -212,7 +230,7 @@ class DecisionTests(unittest.TestCase):
         # 已知报价代币：8 小时前建的配对池超过 6 小时窗口，静默入册（防重启补数据炸屏）。
         monitor, tmp = make_monitor({"bsc": []})
         with tmp:
-            monitor.poll_once()
+            monitor.set_pool_alerts_enabled(True)
             monitor._fetch_chain = lambda chain: [pool("0x" + "1" * 40)]
             self.assertEqual(len(monitor.poll_once()), 1)
             monitor._fetch_chain = lambda chain: [
@@ -232,6 +250,60 @@ class DecisionTests(unittest.TestCase):
             monitor._fetch_chain = lambda chain: [pool()]
             self.assertEqual(monitor.poll_once(), [])
             self.assertEqual(monitor.store.quote_row("bsc", QUOTE)["status"], "legacy")
+            monitor.close()
+
+    def test_lookup_unavailable_never_alerts_until_verified(self):
+        """反查没做成就不许弹（2026-12-01 用户对着误报问「之前就有了啊」）。
+
+        这是**故意 fail-closed**：拿不到历史就先记 ``pending``，等下一个池子重试反查，
+        核实成 ``new`` 才补一条「新报价代币」。
+        """
+        monitor, tmp = make_monitor({"bsc": []}, lookup=lambda chain, address: None)
+        with tmp:
+            monitor.poll_once()
+            monitor._fetch_chain = lambda chain: [pool("0x" + "1" * 40)]
+            self.assertEqual(monitor.poll_once(), [])
+            self.assertEqual(monitor.store.quote_row("bsc", QUOTE)["status"], "pending")
+
+            # 第二个池子 + 反查恢复 → 这时才补报，而且仍是「新报价代币」
+            monitor.pool_lookup = lambda chain, address: NOW_MS - 60 * 1000
+            monitor._fetch_chain = lambda chain: [
+                pool("0x" + "2" * 40, name="V2 / ANTB", liquidity=900.0)
+            ]
+            hits = monitor.poll_once()
+            self.assertEqual([hit["kind"] for hit in hits], ["new-quote"])
+            row = monitor.store.quote_row("bsc", QUOTE)
+            self.assertEqual(row["status"], "new")
+            self.assertEqual(row["verified"], 1)
+            monitor.close()
+
+    def test_legacy_quote_token_only_reports_big_pools(self):
+        """老计价单位（比如 solana 上的 PUMP）不能享受「前 3 个配对池各报一条」。
+
+        2026-12-01 的误报就是这个：``Ye / PUMP`` 只有 $3,210，却因为「PUMP 是本轮新
+        出现的报价代币」被当成第 1 个配对池弹了出来 —— 而 PUMP 早在当计价单位。
+        """
+        monitor, tmp = make_monitor(
+            {"bsc": []}, lookup=lambda chain, address: NOW_MS - 30 * 86400 * 1000
+        )
+        with tmp:
+            monitor.set_pool_alerts_enabled(True)
+            monitor._fetch_chain = lambda chain: [pool("0x" + "1" * 40, liquidity=3210.0)]
+            self.assertEqual(monitor.poll_once(), [])
+            self.assertEqual(monitor.store.quote_row("bsc", QUOTE)["status"], "legacy")
+
+            # 小池子（$3,210）静默
+            monitor._fetch_chain = lambda chain: [
+                pool("0x" + "2" * 40, name="Ye / ANTB", liquidity=3210.0)
+            ]
+            self.assertEqual(monitor.poll_once(), [])
+
+            # 大池子（$45,000）照报
+            monitor._fetch_chain = lambda chain: [
+                pool("0x" + "3" * 40, name="BIG / ANTB", base_symbol="BIG", liquidity=45000.0)
+            ]
+            hits = monitor.poll_once()
+            self.assertEqual([hit["kind"] for hit in hits], ["new-pool"])
             monitor.close()
 
     def test_hourly_cap_stops_alerting_but_keeps_recording(self):
@@ -264,7 +336,7 @@ class DecisionTests(unittest.TestCase):
             status = monitor.status()
             self.assertIn("bsc", status["chainErrors"])
             # 失败那轮**不算**基线：下一轮仍按「首轮」处理，绝不把突发当新币炸出来。
-            self.assertFalse(status["baselineDone"]["bsc"])
+            self.assertFalse(status["firstCycleDone"]["bsc"])
             monitor.close()
 
 

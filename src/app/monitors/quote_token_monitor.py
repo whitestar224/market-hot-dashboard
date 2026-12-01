@@ -163,8 +163,20 @@ QUOTE_TOKEN_MIN_LIQUIDITY_USD = max(0.0, float(
     os.getenv("QUOTE_TOKEN_MIN_LIQUIDITY_USD", "200") or 200
 ))
 
-#: 每个报价代币「前 N 个配对池各报一条」的 N。
+#: 每个报价代币「前 N 个配对池各报一条」的 N（**只在配对池弹窗打开时才生效**）。
 QUOTE_POOL_ALERT_FIRST_N = max(0, int(os.getenv("QUOTE_POOL_ALERT_FIRST_N", "3") or 3))
+
+#: 「已有报价代币又开了一个新配对池」要不要弹。**默认关**。
+#:
+#: 用户 2026-12-01 第三次重申：「我要的不是配对池新币，说了多少遍，我要的是报价代币，
+#: 比如这里的 PUMP，但是 PUMP 已经出现过很久了」。也就是说唯一值得打扰的是
+#: **「某个币第一次被当成计价单位」**这一件事；`XXX/PUMP` 这种「老计价单位 + 新标的」
+#: 每天都在发生，报出来就是他明确不要的东西。
+#: 数据仍然照常入库（``quote_pools`` 表里能看到），想看时把
+#: ``QUOTE_POOL_ALERTS=1`` 打开即可，不用改代码。
+QUOTE_POOL_ALERTS = str(os.getenv("QUOTE_POOL_ALERTS", "0") or "0").strip().lower() in {
+    "1", "true", "yes", "on",
+}
 
 #: 前 N 个配对池的流动性下限（USD）。
 QUOTE_POOL_MIN_LIQUIDITY_USD = max(0.0, float(
@@ -542,6 +554,15 @@ class QuoteTokenStore:
             )
             self.conn.commit()
 
+    def set_quote_status(self, chain: str, address: str, status: str, *, verified: bool) -> None:
+        """改判定结论。只用于 ``pending``（反查没做成）后来被核实成 new / legacy。"""
+        with self.lock:
+            self.conn.execute(
+                "UPDATE quote_tokens SET status = ?, verified = ? WHERE chain = ? AND address = ?",
+                (_text(status, 20), 1 if verified else 0, chain, address),
+            )
+            self.conn.commit()
+
     def count_alerted_pools(self, chain: str, address: str) -> int:
         with self.lock:
             row = self.conn.execute(
@@ -680,10 +701,11 @@ class QuoteTokenMonitor:
         #: 每链自己的退避截止时刻（monotonic 秒）。实测 GT 的 429 是**按链**发生的，
         #: 一条链被限流不该连坐其他三条。
         self.chain_backoff_until: dict[str, float] = {}
-        #: 还没跑过一轮基线判定的链 —— 首轮只建基线，不弹窗。
-        self._pending_baseline: set[str] = {
+        #: 还没成功跑过一轮的链（**只用于诊断展示**，不参与任何判定 —— 2026-12-01
+        #: 把「首轮基线」这个闸删了，见 ``_classify_new_quote`` 的说明）。
+        self._pending_first_cycle: set[str] = {
             chain for chain in self.chains
-            if self.store.setting(f"baseline:{chain}", "0") != "1"
+            if self.store.setting(f"firstcycle:{chain}", "0") != "1"
         }
         self._verify_budget = 0
         self._verify_breaker_until = 0.0
@@ -701,6 +723,13 @@ class QuoteTokenMonitor:
 
     def set_alerts_enabled(self, enabled: bool) -> None:
         self.store.set_setting("alerts_enabled", "1" if enabled else "0")
+
+    def pool_alerts_enabled(self) -> bool:
+        """「已有报价代币又开了个新配对池」要不要弹。默认跟着环境变量，可运行时改。"""
+        return self.store.setting("pool_alerts_enabled", "1" if QUOTE_POOL_ALERTS else "0") != "0"
+
+    def set_pool_alerts_enabled(self, enabled: bool) -> None:
+        self.store.set_setting("pool_alerts_enabled", "1" if enabled else "0")
 
     # -- 取数 ----------------------------------------------------------
     def _client(self) -> Any:
@@ -797,8 +826,22 @@ class QuoteTokenMonitor:
         return earliest or None
 
     # -- 判定 ----------------------------------------------------------
-    def _classify_new_quote(self, chain: str, row: Mapping[str, Any], now_ms: int) -> tuple[str, bool]:
-        """新报价代币的三层闸，返回 ``(status, verified)``，status ∈ {new, legacy}。"""
+    def _classify_new_quote(
+        self, chain: str, row: Mapping[str, Any], now_ms: int
+    ) -> tuple[str, bool]:
+        """新报价代币的三层闸，返回 ``(status, verified)``。
+
+        status ∈ ``new`` / ``legacy`` / ``pending``。``pending`` 是**故意不弹**的：
+        反查没做成（429 熔断 / 接口失败 / 本轮预算用完）时，我们并不知道它是新是老，
+        宁可先记着、等下一个池子再核实，也不能把「不知道」当成「新」报给用户
+        （2026-12-01 用户对着一张 ANTHROPIC 的卡片问「之前就有了啊」—— 就是这类误差
+        最刺眼的样子）。
+
+        **没有「首轮基线」这回事**（2026-12-01 删掉）。原来第一轮只入库不弹，结果
+        当天 13:59 第一次被当成计价侧的 `MINIMAXB` 被整批吞了 —— 而 `new_pools` 本来
+        只回最近 20 个池子，历史根本进不来，那个「防炸屏」是凭想象加的闸。现在统一
+        走这三层，靠每小时 12 条的上限兜底。
+        """
         window_ms = int(QUOTE_TOKEN_NEW_WINDOW_SECONDS * 1000)
         created = int(row.get("createdAt") or 0)
         if created and now_ms - created > window_ms:
@@ -807,7 +850,7 @@ class QuoteTokenMonitor:
         address = _text((row.get("quote") or {}).get("address"), 120)
         earliest = self._lookup_earliest_quote_pool_ms(chain, address)
         if earliest is None:
-            return ("new", False)
+            return ("pending", False)
         if now_ms - earliest > window_ms:
             return ("legacy", True)
         return ("new", True)
@@ -847,7 +890,6 @@ class QuoteTokenMonitor:
         pool = _text(row.get("pool"), 120)
         if not quote_address or not pool:
             return None
-        baseline = chain in self._pending_baseline
         # ① 主流计价资产：天天都在配，报出来就是刷屏。只入库，连弹窗判定都不走。
         if mainstream_quote_label(chain, quote_address):
             self.store.insert_pool(row)
@@ -856,12 +898,6 @@ class QuoteTokenMonitor:
         known = self.store.quote_row(chain, quote_address)
         if known is None:
             liquidity = float(row.get("liquidityUsd") or 0.0)
-            if baseline:
-                # 首轮基线：**只入库，不判定、不反查、不弹窗**。否则一启动就把当前
-                # new_pools 里的几百个报价代币全当成「新出现的」炸出来。
-                self.store.upsert_quote(row, status="baseline", verified=False)
-                self.store.insert_pool(row)
-                return None
             status, verified = self._classify_new_quote(chain, row, now_ms)
             should_alert = (
                 status == "new"
@@ -886,6 +922,26 @@ class QuoteTokenMonitor:
         created = int(row.get("createdAt") or 0)
         too_old = bool(created) and now_ms - created > int(QUOTE_POOL_MAX_AGE_SECONDS * 1000)
         known_status = _text(known.get("status"), 20) or "new"
+
+        if known_status == "pending":
+            # 上次没核实成（反查 429 / 熔断）。这一轮再试，核实之前**绝不弹**。
+            if too_old:
+                self.store.set_quote_status(chain, quote_address, "legacy", verified=True)
+            else:
+                status, verified = self._classify_new_quote(chain, row, now_ms)
+                if status == "pending":
+                    self.store.insert_pool(row)
+                    self.store.bump_quote_pool(chain, quote_address)
+                    return None
+                self.store.set_quote_status(chain, quote_address, status, verified=verified)
+                if status == "new" and liquidity >= QUOTE_TOKEN_MIN_LIQUIDITY_USD and budget_left > 0:
+                    self.store.insert_pool(row, alerted_at=now_ms)
+                    self.store.mark_quote_alerted(chain, quote_address, now_ms)
+                    return self._quote_context(row, now_ms, verified=True)
+            self.store.insert_pool(row)
+            self.store.bump_quote_pool(chain, quote_address)
+            return None
+
         if known_status == "new" and int(known.get("alerted_at") or 0) <= 0:
             # 之前判成「新报价代币」，但当轮流动性不够 / 预算用完，所以**还没报过**。
             # 这一次要补的是「新报价代币」那条，不能降级成「第 n 个配对池」——
@@ -901,8 +957,20 @@ class QuoteTokenMonitor:
             self.store.insert_pool(row)
             self.store.bump_quote_pool(chain, quote_address)
             return None
+        if not self.pool_alerts_enabled():
+            # 配对池弹窗默认关：用户要的只有「某个币第一次当计价单位」。
+            # 数据照常入库，只是不打扰。
+            self.store.insert_pool(row)
+            self.store.bump_quote_pool(chain, quote_address)
+            return None
         alerted_pools = self.store.count_alerted_pools(chain, quote_address)
-        if alerted_pools < QUOTE_POOL_ALERT_FIRST_N:
+        # 「前 3 个配对池各报一条」**只给真·新报价代币**。legacy（当计价单位的历史超过
+        # 24 小时）和 baseline（我们上线前就存在的）只报 ≥$20k 的大池 —— 否则像 solana
+        # 上的 PUMP 这种早就在当计价单位的币，随便配个 $3k 的池子都要弹，等于刷屏
+        # （2026-12-01 `Ye / PUMP` $3,210 就是这么误报的）。
+        if known_status in ("legacy", "baseline"):
+            threshold = QUOTE_POOL_BIG_LIQUIDITY_USD
+        elif alerted_pools < QUOTE_POOL_ALERT_FIRST_N:
             threshold = QUOTE_POOL_MIN_LIQUIDITY_USD
         else:
             threshold = QUOTE_POOL_BIG_LIQUIDITY_USD
@@ -970,10 +1038,10 @@ class QuoteTokenMonitor:
                     continue
                 contexts.append(context)
                 budget_left -= 1
-            # 这一轮成功跑完才算建立基线 —— 中途抛异常的那几轮会让首轮看起来「全是新币」。
-            if chain in self._pending_baseline:
-                self._pending_baseline.discard(chain)
-                self.store.set_setting(f"baseline:{chain}", "1")
+            # 只记「这条链跑通过一轮」，给诊断看；不参与判定。
+            if chain in self._pending_first_cycle:
+                self._pending_first_cycle.discard(chain)
+                self.store.set_setting(f"firstcycle:{chain}", "1")
 
         self.last_cycle_finished_at = now_ms
         self.last_cycle_alerted = len(contexts)
@@ -1021,11 +1089,12 @@ class QuoteTokenMonitor:
 
     # -- 诊断 ----------------------------------------------------------
     def status(self) -> dict[str, Any]:
-        baseline = {chain: chain not in self._pending_baseline for chain in self.chains}
+        first_cycle = {chain: chain not in self._pending_first_cycle for chain in self.chains}
         return {
             "ok": True,
             "chains": list(self.chains),
             "alertsEnabled": self.alerts_enabled(),
+            "poolAlertsEnabled": self.pool_alerts_enabled(),
             "pollSeconds": self.poll_seconds,
             "newWindowSeconds": int(QUOTE_TOKEN_NEW_WINDOW_SECONDS),
             "maxPerHour": QUOTE_MAX_PER_HOUR,
@@ -1040,7 +1109,7 @@ class QuoteTokenMonitor:
                 for chain, until in self.chain_backoff_until.items()
                 if until > time.monotonic()
             },
-            "baselineDone": baseline,
+            "firstCycleDone": first_cycle,
             "verifyBreakerSeconds": max(0, int(self._verify_breaker_until - time.monotonic())),
             "quotes": self.store.list_quotes(limit=40),
             "recentPools": self.store.recent_pools(limit=40),
