@@ -1099,8 +1099,8 @@ DEFAULT_SMART_MONEY_SEEDS = DEFAULT_SMART_MONEY_SEEDS + tuple(
 # ---------------------------------------------------------------------------
 ELYSIUM_SMART_MONEY_WALLETS: tuple[tuple[str, str, float], ...] = (
     # 昵称带上链名：弹窗标题是「KOL <昵称> 买入 X」，只写「追踪 · 7b3d…8d61」看不出
-    # 这是哪条链的人。但用户点到名的（casino / panz.hl / 0x9 / antiposition / mojoppg）
-    # 一律直接用真名 —— 占位式的「Elysium 聪明钱 · f907…6d4c」在弹窗里等于没有名字。
+    # 这是哪条链的人。但用户点到名的（casino / panz.hl / 0x9 / antiposition / mojoppg /
+    # nightwing）一律直接用真名 —— 占位式的「Elysium 聪明钱 · f907…6d4c」在弹窗里等于没有名字。
     #
     # 7b3d 这条用户 2026-11-10 给出了真名「名字是casino」。
     ("0x7b3d8e939ee08b52d06ab5e6f85791a6007e8d61", "casino", 100.0),
@@ -1117,6 +1117,10 @@ ELYSIUM_SMART_MONEY_WALLETS: tuple[tuple[str, str, float], ...] = (
     # 2026-12-01 用户点名：「0xe0e8…c7a7，这个也是 elysium 的聪明钱地址，KOL 是 mojoppg」。
     # 链上核验：chainId 99901，EOA（非合约），nonce 519，余额 6.3939 HYPE。
     ("0xe0e8c1d735698060477e79a8e4c20276fc2ec7a7", "mojoppg", 100.0),
+    # 2026-12-01 20:55 用户点名：「elysium 再加一个 KOL：nightwing」。
+    # 链上核验：chainId 99901，EOA（非合约），nonce **2102**、余额 82.1512 HYPE —— 这条链上
+    # 目前手上最活跃的一支（其余几支 nonce 80~519）。走轮询，激活后实跑估一下真实噪量。
+    ("0x395e9b25043842dde5bcdfe18ec125bde88067f5", "nightwing", 100.0),
 )
 
 #: 改过名的老种子：``seed_wallets`` 走 ``INSERT OR IGNORE``，**改代码里的昵称对已入库

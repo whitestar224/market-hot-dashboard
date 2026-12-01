@@ -48,6 +48,7 @@ ELYSIUM_F907_WALLET = "0xf907877022b1e61232aca00661d6fb629b356d4c"   # 用户取
 ELYSIUM_0X9_WALLET = "0x95657b8a4b37caa05e4b74bdb48c7e3f094c85dc"    # 用户取名 0x9
 ELYSIUM_ANTPOSITIONS_WALLET = "0xa83b73f5644cde337b61da79589f10ea15548811"  # antiposition
 ELYSIUM_MOJOPPG_WALLET = "0xe0e8c1d735698060477e79a8e4c20276fc2ec7a7"      # mojoppg
+ELYSIUM_NIGHTWING_WALLET = "0x395e9b25043842dde5bcdfe18ec125bde88067f5"    # nightwing
 ROBINHOOD_PLAIN_WALLET = "0xe28601398a5448d1147e6e8b0e0c6d686f0d216d"
 AFENG_WALLET = "0xbf004bff64725914ee36d03b87d6965b0ced4903"
 COWBOY_WALLET = "0xe1e3252b8b2f9bf2a8335389ba8ee62e6ea29407"
@@ -836,6 +837,7 @@ class SmartMoneyMonitorTests(unittest.TestCase):
                 # 一行只是因为来源不同 —— 所以这里断言两条链都在，而不是只有 elysium。
                 (ELYSIUM_ANTPOSITIONS_WALLET, "antiposition"),
                 (ELYSIUM_MOJOPPG_WALLET, "mojoppg"),
+                (ELYSIUM_NIGHTWING_WALLET, "nightwing"),
             ):
                 with self.subTest(address=address):
                     row = seeded.store.wallet("elysium", address)
