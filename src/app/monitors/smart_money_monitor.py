@@ -2957,6 +2957,8 @@ class SmartMoneyMonitor:
         # 「KOL 共振」单独提醒的回调（用户 2026-10-27）。只在三个人**都**买了同一个
         # 代币时触发一次，见 :meth:`_maybe_emit_kol_sync`。
         self.sync_alert_callback: Callable[[dict[str, Any]], Any] | None = None
+        # 「这个币被买了」的旁路（给报价代币监控反查计价侧用，见 set_token_watch_callback）。
+        self.token_watch_callback: Callable[[dict[str, Any]], Any] | None = None
         self.kol_sync_wallets: dict[str, str] = active_kol_sync_wallets()
         # 「同车增加」看的全量追踪钱包（含核心三人）。测试里可以替换。
         self.kol_sync_track_wallets: dict[str, str] = active_kol_sync_track_wallets()
@@ -3006,6 +3008,18 @@ class SmartMoneyMonitor:
 
     def set_alert_callback(self, callback: Callable[[dict[str, Any]], Any] | None) -> None:
         self.alert_callback = callback
+
+    def set_token_watch_callback(
+        self, callback: Callable[[dict[str, Any]], Any] | None
+    ) -> None:
+        """「这个币被聪明钱买了」的旁路回调（**不负责弹窗**）。
+
+        给 ``quote_token_monitor`` 用：它靠这笔买单反查池子的计价侧，从而覆盖
+        GeckoTerminal / GMGN 战壕榜都不收录的 launchpad（2026-12-02 的
+        ``米兔 / wXIAOx`` 就是这么漏掉的）。回调里**只该入队**，不要做网络请求 ——
+        它会跑在聪明钱的轮询线程上。
+        """
+        self.token_watch_callback = callback
 
     def set_sync_alert_callback(
         self, callback: Callable[[dict[str, Any]], Any] | None
@@ -3316,6 +3330,13 @@ class SmartMoneyMonitor:
             stored["alertedAt"] = _now_ms()
         elif suppressed:
             stored["popupSuppressed"] = "daily-first"
+        # 「这个币的计价侧是谁」交给报价代币监控反查。只在**过门槛的买单**上触发：
+        # 那 20 个 aux 钱包（阈值 10 亿）每天几百笔，全推过去等于把 GMGN 打爆。
+        if result["created"] and stored.get("popupEligible") and self.token_watch_callback:
+            try:
+                self.token_watch_callback(stored)
+            except Exception as exc:  # 旁路绝不能影响主流程
+                self.last_error = f"token-watch: {type(exc).__name__}: {str(exc)[:120]}"
         # 「三个人同时上车」是另一件事：金额可能都没过门槛，但要单独提醒一次。
         if result["created"]:
             self._maybe_emit_kol_sync(stored)

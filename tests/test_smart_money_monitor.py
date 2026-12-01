@@ -1935,5 +1935,56 @@ class PonsSeedRegistrationTests(unittest.TestCase):
         self.assertIn(PONS_WALLET, QUOTE_TOKEN_PAYMENT_WALLETS)
 
 
+class TokenWatchCallbackTests(unittest.TestCase):
+    """`token_watch_callback`：聪明钱买单 → 报价代币监控反查计价侧（2026-12-02）。
+
+    为什么只在**过门槛**的买单上触发：那 20 个 aux 钱包阈值是 10 亿 U（只记录不弹窗），
+    每天几百笔，全推过去等于拿同一批币把 GMGN 打爆。
+    """
+
+    def setUp(self):
+        self.monitor = SmartMoneyMonitor(Path(tempfile.mkdtemp()) / "watch.sqlite")
+        self.monitor.add_wallet({
+            "chain": "bsc", "address": CRYPTO_CHARMING_WALLET,
+            "nickname": "高频哥", "alertThresholdUsd": 100,
+        })
+        self.seen = []
+        self.monitor.set_token_watch_callback(self.seen.append)
+
+    def tearDown(self):
+        self.monitor.close()
+
+    def _buy(self, tx: str, *, token: str = TOKEN, usd: float = 300.0) -> dict:
+        return self.monitor.record_buy({
+            "chain": "bsc", "walletAddress": CRYPTO_CHARMING_WALLET,
+            "transactionHash": tx, "tokenAddress": token, "symbol": "米兔",
+            "tokenAmount": 10.0, "paymentAsset": "BNB",
+            "paymentAmount": usd, "paymentUsd": usd, "priceUsd": 30.0,
+            "details": {"classification": "net-token-flow", "readOnly": True},
+        })
+
+    def test_fires_for_eligible_buys_only(self):
+        self._buy("0x" + "c1" * 32)
+        self.assertEqual(len(self.seen), 1)
+        self.assertEqual(self.seen[0]["tokenAddress"], TOKEN)
+        self.assertEqual(self.seen[0]["walletNickname"], "高频哥")
+        self.assertAlmostEqual(self.seen[0]["paymentUsd"], 300.0, places=1)
+
+        # 不过门槛（$5 < 100U）→ 不推。
+        self._buy("0x" + "c2" * 32, token="0x" + "22" * 20, usd=5.0)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_callback_error_never_breaks_record(self):
+        def boom(_event):
+            raise RuntimeError("下游炸了")
+
+        self.monitor.set_token_watch_callback(boom)
+        result = self._buy("0x" + "d1" * 32)
+        # 记账照常，失败只落 last_error（旁路不许影响聪明钱主流程）。
+        self.assertTrue(result["created"])
+        self.assertEqual(len(self.monitor.store.list_events(limit=10)), 1)
+        self.assertIn("token-watch", self.monitor.last_error)
+
+
 if __name__ == "__main__":
     unittest.main()

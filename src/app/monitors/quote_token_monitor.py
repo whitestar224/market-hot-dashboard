@@ -265,6 +265,51 @@ QUOTE_POOL_RETENTION_SECONDS = max(86400.0, float(
     os.getenv("QUOTE_POOL_RETENTION_SECONDS", str(14 * 86400)) or 14 * 86400
 ))
 
+#: 「聪明钱买入 → 反查它的计价侧」这一路的开关。默认开。
+#:
+#: 为什么需要它（2026-12-02 用户报的漏）：BSC 上的 `米兔` 用 `wXIAOx`（小米股票
+#: 代币）当计价，池子开在 **`geniusfun`** 这个 launchpad 上 —— GeckoTerminal 的
+#: `/networks/bsc/dexes/geniusfun` 直接 **404**（GT 根本不索引它），GMGN 战壕榜的
+#: 45 条里也没有。上游两条新池源都不收录，`new_pools` 里永远看不到这个池子。
+#:
+#: 但我们**本来就看得到 KOL 的买单** —— 由一笔买单反查它所在池子的报价侧，等于
+#: 绕开「上游必须先收录这个 dex」这个前提。这是唯一能覆盖新 launchpad 的路子。
+QUOTE_KOL_DETECT = str(os.getenv("QUOTE_KOL_DETECT", "1") or "1").strip().lower() in {
+    "1", "true", "yes", "on",
+}
+
+#: 待反查的买单最多排这么多（超了丢最旧的）。一轮只处理几条 —— GMGN 有缓存，
+#: 但别让一笔热币的几十条买单在一轮里连打几十次。
+QUOTE_KOL_QUEUE_MAX = max(1, int(os.getenv("QUOTE_KOL_QUEUE_MAX", "200") or 200))
+QUOTE_KOL_DRAIN_PER_CYCLE = max(1, int(os.getenv("QUOTE_KOL_DRAIN_PER_CYCLE", "6") or 6))
+
+#: 同一笔（链, 标的）最多问几轮。GMGN 429 时留着，别一次失败就永久放弃。
+QUOTE_KOL_MAX_ATTEMPTS = max(1, int(os.getenv("QUOTE_KOL_MAX_ATTEMPTS", "3") or 3))
+
+
+def tradfi_quote_label(chain: Any, address: Any, symbol: Any) -> str:
+    """报价币是不是「代币化股票 / ETF」。命中返回展示标签，否则 ""。
+
+    复用 `market_maker_monitor.looks_like_tokenized_equity` —— 那套判据是 2026-11-16
+    为「做市商新标的」定下的（Solana mint ``Xs`` 前缀 + 符号 ``…X`` 形状），
+    同一份事实不该有两套写法。这里**懒导入**：两个 monitor 模块互相不 import，
+    免得以后谁先加载谁就炸。
+
+    **为什么单独抽出来**：`QUOTE_TOKEN_MAX_AGE_SECONDS`（报价币自己 ≤30 天）挡的是
+    「半个月前就在当计价的老 meme」，而「老股票代币第一次被拿来当计价」恰恰是最强的
+    信号 —— 2026-12-02 的 `wXIAOx` 建币 123 天，就是被那道闸误杀成 legacy 的。
+    """
+    try:
+        from app.monitors.market_maker_monitor import looks_like_tokenized_equity
+    except Exception:  # pragma: no cover - 只在模块循环导入时才会走到
+        return ""
+    try:
+        if looks_like_tokenized_equity(chain, address, symbol):
+            return "股票代币"
+    except Exception:
+        return ""
+    return ""
+
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
@@ -757,6 +802,80 @@ class QuoteTokenMonitor:
         self._gmgn_backoff_until = 0.0
         #: GMGN 明确不认的链（返回 400/404/501）。这些链退回 GT 单源，别每轮白问。
         self._gmgn_unsupported: set[str] = set()
+        # -- 「聪明钱买单反查计价侧」这一路（见 QUOTE_KOL_DETECT 的说明）--------
+        #: 待反查的买单：``(chain, 标的地址) -> 最新一条上下文``。用 dict 而不是 list，
+        #: 同一个币被五个钱包买只要问一次。
+        self._kol_queue: dict[tuple[str, str], dict[str, Any]] = {}
+        self._kol_lock = threading.Lock()
+        #: 已经问出结论的 (链, 标的)。进程内去重，避免同一笔被反复问。
+        self._kol_done: set[tuple[str, str]] = set()
+        #: 问了几轮还没结论（GMGN 429）。到 QUOTE_KOL_MAX_ATTEMPTS 就放弃这一笔。
+        self._kol_attempts: dict[tuple[str, str], int] = {}
+
+    # -- 聪明钱买单入口（跨线程调用）------------------------------------------------
+    def enqueue_kol_buy(
+        self,
+        chain: Any,
+        token_address: Any,
+        *,
+        symbol: Any = "",
+        wallet: Any = "",
+        usd: Any = 0.0,
+    ) -> bool:
+        """聪明钱买入了一个币 → 排队反查「它这个池子的计价侧是谁」。
+
+        由 ``server.py`` 在聪明钱弹窗路径上调用（**另一个线程**），所以只入队不干活；
+        真正判定在轮询线程里做（``_drain_kol_queue``），避免多线程抢 store。
+
+        返回 True 表示确实入队了。以下情况直接忽略：总闸关着、地址不像链上地址、
+        这个标的已经问出过结论。
+        """
+        if not QUOTE_KOL_DETECT or not self.alerts_enabled():
+            return False
+        chain_key = _text(chain, 20).strip().lower()
+        base = quote_identity(chain_key, token_address)
+        if not base:
+            return False
+        key = (chain_key, base)
+        with self._kol_lock:
+            if key in self._kol_done:
+                return False
+            if key not in self._kol_queue and len(self._kol_queue) >= QUOTE_KOL_QUEUE_MAX:
+                # 队列满了丢最旧的一条：新买单永远比旧的有价值。
+                self._kol_queue.pop(next(iter(self._kol_queue)), None)
+            self._kol_queue[key] = {
+                "chain": chain_key,
+                "address": base,
+                "symbol": _text(symbol, 40),
+                "wallet": _text(wallet, 40),
+                "usd": max(0.0, _safe_float(usd) or 0.0),
+                "queuedAt": _now_ms(),
+            }
+        return True
+
+    def _drain_kol_queue(self) -> list[dict[str, Any]]:
+        with self._kol_lock:
+            if not self._kol_queue:
+                return []
+            keys = list(self._kol_queue)[:QUOTE_KOL_DRAIN_PER_CYCLE]
+            items = [self._kol_queue.pop(key) for key in keys]
+        return items
+
+    def _kol_settle(self, key: tuple[str, str], *, done: bool) -> None:
+        with self._kol_lock:
+            if done:
+                self._kol_done.add(key)
+                self._kol_attempts.pop(key, None)
+                if len(self._kol_done) > 4000:  # 进程内防无限涨
+                    self._kol_done.clear()
+                return
+            attempts = self._kol_attempts.get(key, 0) + 1
+            if attempts >= QUOTE_KOL_MAX_ATTEMPTS:
+                self._kol_done.add(key)
+                self._kol_attempts.pop(key, None)
+            else:
+                self._kol_attempts[key] = attempts
+
 
     # -- 回调 / 开关 ---------------------------------------------------
     def set_alert_callback(self, callback: Callable[[dict[str, Any]], Any] | None) -> None:
@@ -896,7 +1015,7 @@ class QuoteTokenMonitor:
 
     # -- 判定 ----------------------------------------------------------
     def _classify_new_quote(
-        self, chain: str, row: Mapping[str, Any], now_ms: int
+        self, chain: str, row: Mapping[str, Any], now_ms: int, *, tradfi: str = ""
     ) -> tuple[str, bool]:
         """新报价代币的判定，返回 ``(status, verified)``。
 
@@ -911,6 +1030,11 @@ class QuoteTokenMonitor:
            「不知道」当成「新」报给用户（2026-12-01 用户对着一张 ANTHROPIC 的卡片问
            「之前就有了啊」—— 就是这类误差最刺眼的样子）。
 
+        **``tradfi`` 非空时跳过第 2 闸**（代币化股票/ETF 当计价）。理由见
+        :func:`tradfi_quote_label`：30 天的本意是挡「老 meme 又当计价」，而老股票代币
+        第一次被拿来当计价恰恰是最强的信号。2026-12-02 的 `wXIAOx`（建币 123 天）
+        就是被这道闸误杀成 legacy 的。
+
         **没有「首轮基线」这回事**（2026-12-01 删掉）。原来第一轮只入库不弹，结果
         当天 13:59 第一次被当成计价侧的 `MINIMAXB` 被整批吞了 —— 而 `new_pools` 本来
         只回最近 20 个池子，历史根本进不来，那个「防炸屏」是凭想象加的闸。
@@ -919,6 +1043,8 @@ class QuoteTokenMonitor:
         created = int(row.get("createdAt") or 0)
         if created and now_ms - created > window_ms:
             return ("legacy", True)
+        if tradfi:
+            return ("new", True)
         address = _text((row.get("quote") or {}).get("address"), 120)
         status, _quote_addr, _quote_symbol, token_created_ms = self.pair_resolver(chain, address)
         if status == "unavailable":
@@ -947,6 +1073,12 @@ class QuoteTokenMonitor:
             "quoteName": _text(quote.get("name"), 120),
             "baseAddress": _text(base.get("address"), 120),
             "baseSymbol": _text(base.get("symbol"), 40),
+            # 代币化股票/ETF 当计价（""=不是）。排版层据此换措辞，并把「老币」的
+            # 那点疑虑讲清楚 —— 见 tradfi_quote_label 的说明。
+            "tradfi": tradfi_quote_label(
+                _text(row.get("chain"), 20), _text(quote.get("address"), 120),
+                _text(quote.get("symbol"), 40),
+            ),
         }
 
     @staticmethod
@@ -986,9 +1118,11 @@ class QuoteTokenMonitor:
             return None
 
         known = self.store.quote_row(chain, quote_address)
+        # 代币化股票/ETF 当计价 → 免掉「报价币自己 ≤30 天」那道闸（见 tradfi_quote_label）。
+        tradfi = tradfi_quote_label(chain, quote_address, _text(quote.get("symbol"), 40))
         if known is None:
             liquidity = float(row.get("liquidityUsd") or 0.0)
-            status, verified = self._classify_new_quote(chain, row, now_ms)
+            status, verified = self._classify_new_quote(chain, row, now_ms, tradfi=tradfi)
             should_alert = (
                 status == "new"
                 and liquidity >= QUOTE_TOKEN_MIN_LIQUIDITY_USD
@@ -1018,7 +1152,7 @@ class QuoteTokenMonitor:
             if too_old:
                 self.store.set_quote_status(chain, quote_address, "legacy", verified=True)
             else:
-                status, verified = self._classify_new_quote(chain, row, now_ms)
+                status, verified = self._classify_new_quote(chain, row, now_ms, tradfi=tradfi)
                 if status == "pending":
                     self.store.insert_pool(row)
                     self.store.bump_quote_pool(chain, quote_address)
@@ -1072,6 +1206,111 @@ class QuoteTokenMonitor:
         self.store.mark_quote_alerted(chain, quote_address, now_ms)
         return self._pool_context(row, now_ms, pair_index=alerted_pools + 1)
 
+    # -- 聪明钱买单反查（另一条入口，见 QUOTE_KOL_DETECT）-----------------------------
+    @staticmethod
+    def _kol_row(
+        item: Mapping[str, Any], quote_address: str, quote_symbol: str, base_symbol: str
+    ) -> dict[str, Any]:
+        """把一条 KOL 买单拼成 ``_quote_context`` 认的「假池子」行。
+
+        ``pool`` 留空是**故意的**：这一路根本没有池子地址（上游没收录这个 dex），
+        ``quote_pools`` 表里也不该凭空多一条空池子。``poolName`` 只用来排版。
+        """
+        return {
+            "chain": _text(item.get("chain"), 20).strip().lower(),
+            "pool": "",
+            "poolName": f"{base_symbol or '?'} / {quote_symbol or '?'}",
+            "dex": "",
+            "liquidityUsd": 0.0,
+            "createdAt": 0,
+            "base": {
+                "address": _text(item.get("address"), 120), "symbol": base_symbol, "name": "",
+            },
+            "quote": {"address": quote_address, "symbol": quote_symbol, "name": ""},
+        }
+
+    def _record_kol_quote(
+        self,
+        item: Mapping[str, Any],
+        quote_address: str,
+        quote_symbol: str,
+        base_symbol: str,
+        *,
+        status: str,
+        alerted: bool,
+        now_ms: int,
+    ) -> None:
+        row = self._kol_row(item, quote_address, quote_symbol, base_symbol)
+        self.store.upsert_quote(
+            row, status=status, verified=True, alerted_at=now_ms if alerted else 0
+        )
+
+    def _observe_kol_buy(
+        self, item: Mapping[str, Any], now_ms: int, *, budget_left: int
+    ) -> dict[str, Any] | None:
+        """一笔聪明钱买单 → 反查这个币的计价侧，判定是不是「新报价代币」。
+
+        与 :meth:`_observe` 的区别：这里**没有池子行**（上游根本没收录这个池子，
+        比如 BSC 的 ``geniusfun``），所以「池子够新」「流动性够」两条都套不上 ——
+        手上唯一的事实是「GMGN 说这个标的的交易对是 X，而 X 不是主流计价资产」。
+        """
+        chain = _text(item.get("chain"), 20).strip().lower()
+        base_address = _text(item.get("address"), 120)
+        base_symbol = _text(item.get("symbol"), 40)
+        key = (chain, base_address)
+
+        status, quote_address, quote_symbol, _created = self.pair_resolver(chain, base_address)
+        if status != "ok" or not quote_address:
+            # 与池子路径同一条原则：**问不到不猜**。只有 GMGN 明确不认这条链才放弃。
+            self._kol_settle(key, done=(status == "unsupported"))
+            return None
+        if mainstream_quote_label(chain, quote_address):
+            self._kol_settle(key, done=True)  # 主流计价，不是信号
+            return None
+        if quote_identity(chain, quote_address) == base_address:
+            self._kol_settle(key, done=True)  # 自己配自己
+            return None
+
+        known = self.store.quote_row(chain, quote_address)
+        if known is not None and (_text(known.get("status"), 20) or "new") != "pending":
+            # 已经判过了（报过的 / 判成老币的）。pending 的例外：那正是要在这里补判的。
+            self._kol_settle(key, done=True)
+            return None
+
+        tradfi = tradfi_quote_label(chain, quote_address, quote_symbol)
+        if not tradfi:
+            q_status, _a, _s, quote_created = self.pair_resolver(chain, quote_address)
+            if q_status == "unavailable":
+                self._kol_settle(key, done=False)  # 年龄问不到 → 留到下轮再问
+                return None
+            if q_status == "ok" and quote_created > 0:
+                if now_ms - quote_created > int(QUOTE_TOKEN_MAX_AGE_SECONDS * 1000):
+                    # 老币第一次被拿来当计价 —— 只记账，不弹（这是用户否掉的那类噪音）。
+                    self._record_kol_quote(
+                        item, quote_address, quote_symbol, base_symbol,
+                        status="legacy", alerted=False, now_ms=now_ms,
+                    )
+                    self._kol_settle(key, done=True)
+                    return None
+
+        if budget_left <= 0:
+            return None  # 这一轮预算用完，**不 settle**，下一轮还有机会
+        self._record_kol_quote(
+            item, quote_address, quote_symbol, base_symbol,
+            status="new", alerted=True, now_ms=now_ms,
+        )
+        self._kol_settle(key, done=True)
+        row = self._kol_row(item, quote_address, quote_symbol, base_symbol)
+        context = self._quote_context(row, now_ms, verified=True)
+        context.update(
+            {
+                "via": "kol",
+                "kolWallet": _text(item.get("wallet"), 40),
+                "kolUsd": float(item.get("usd") or 0.0),
+            }
+        )
+        return context
+
     # -- 主循环 --------------------------------------------------------
     def poll_once(self, *, now: float | None = None) -> list[dict[str, Any]]:
         if not self._cycle_lock.acquire(blocking=False):
@@ -1088,6 +1327,22 @@ class QuoteTokenMonitor:
         errors: list[str] = []
         popped_this_hour = self.store.popped_since(now_ms - 3_600_000)
         budget_left = max(0, QUOTE_MAX_PER_HOUR - popped_this_hour)
+
+        # ① 先处理聪明钱买单：数据最新、也最贴用户此刻关心的事。而且它不受
+        #    「GT 有没有收录这个 dex」影响 —— 这是唯一能覆盖 geniusfun 这类新
+        #    launchpad 的入口（见 QUOTE_KOL_DETECT 的说明）。
+        for item in self._drain_kol_queue():
+            try:
+                context = self._observe_kol_buy(item, now_ms, budget_left=budget_left)
+            except Exception as exc:  # 单笔出问题不拖垮整轮
+                errors.append(
+                    f"kol/{_text(item.get('address'), 20)}: {type(exc).__name__}: {str(exc)[:120]}"
+                )
+                continue
+            if not context:
+                continue
+            contexts.append(context)
+            budget_left -= 1
 
         chain_order = list(self.chains)
         if chain_order:
@@ -1202,6 +1457,9 @@ class QuoteTokenMonitor:
             "gmgnUnsupportedChains": sorted(self._gmgn_unsupported),
             "gmgnBackoffSeconds": max(0, int(self._gmgn_backoff_until - time.monotonic())),
             "gmgnPairCacheEntries": len(self._pair_cache),
+            "kolDetectEnabled": bool(QUOTE_KOL_DETECT),
+            "kolQueuePending": len(self._kol_queue),
+            "kolJudged": len(self._kol_done),
             "quotes": self.store.list_quotes(limit=40),
             "recentPools": self.store.recent_pools(limit=40),
         }

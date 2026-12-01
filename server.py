@@ -27956,6 +27956,11 @@ def send_quote_pool_desktop_alert(context: dict[str, Any]) -> dict[str, Any]:
     age_text = _quote_pool_age_text(age_seconds)
     pair_index = max(0, int(safe_float(context.get("pairIndex"))))
     verified = bool(context.get("verified"))
+    # 「这一条是聪明钱买单反查出来的」—— 没有池子行、也没有流动性，措辞必须据实。
+    via = clean_feed_text(context.get("via"), 20)
+    tradfi = clean_feed_text(context.get("tradfi"), 20)
+    kol_wallet = clean_feed_text(context.get("kolWallet"), 40)
+    kol_usd = max(0.0, safe_float(context.get("kolUsd")))
 
     # 去重 key 里的合约：EVM 统一小写，Solana base58 原样（小写就是另一个 mint）。
     def key_part(value: str) -> str:
@@ -27969,21 +27974,45 @@ def send_quote_pool_desktop_alert(context: dict[str, Any]) -> dict[str, Any]:
             title = f"{title} · {base_symbol} 的报价"
         if liquidity >= 1:
             title = f"{title} · 首池 ${liquidity:,.0f}"
-        body_parts = [chain_label]
-        if dex:
-            body_parts.append(dex)
-        body_parts.append(f"首池 {pool_name}")
-        body_parts.append(f"流动性 ${liquidity:,.0f}" if liquidity >= 1 else "流动性尚未注入")
-        body_parts.append(f"{age_text}前建池")
-        if not verified:
-            # 反查没拿到（429 熔断 / 接口失败）时据实标注 —— 不能假装核实过。
-            body_parts.append("历史未核实")
+        if via == "kol":
+            # 这一路是打聪明钱买单里反查出来的：**没有池子数据**，别硬写「首池 $0」、
+            # 也别写「流动性尚未注入」（那会被读成池子是空的，其实是没收录）。
+            body_parts = [chain_label]
+            if tradfi:
+                body_parts.append(f"{tradfi}当计价")
+            if kol_wallet:
+                body_parts.append(f"KOL {kol_wallet} 买入 {base_symbol} 时发现")
+            else:
+                body_parts.append(f"{base_symbol} 被聪明钱买入时发现")
+            if kol_usd >= 1:
+                body_parts.append(f"该笔 ${kol_usd:,.0f}")
+            body_parts.append("新池未被 GT 收录")
+        else:
+            body_parts = [chain_label]
+            if dex:
+                body_parts.append(dex)
+            body_parts.append(f"首池 {pool_name}")
+            body_parts.append(f"流动性 ${liquidity:,.0f}" if liquidity >= 1 else "流动性尚未注入")
+            body_parts.append(f"{age_text}前建池")
+            if tradfi:
+                # 股票代币当计价是**免年龄闸**进来的（wXIAOx 建币 123 天），
+                # 不标一句会被当成「老币也被报」。
+                body_parts.append(f"{tradfi}当计价")
+            if not verified:
+                # 反查没拿到（429 熔断 / 接口失败）时据实标注 —— 不能假装核实过。
+                body_parts.append("历史未核实")
         headline = "新报价代币"
         view_address = quote_address or base_address
-        speech = (
-            f"{chain_label} 出现新的报价代币 {quote_symbol}，"
-            f"首个交易对 {pool_name}，流动性 {liquidity:,.0f} 美元"
-        )
+        if via == "kol":
+            speech = (
+                f"{chain_label} 上 {quote_symbol} 被拿来当计价资产，"
+                f"{base_symbol} 用它做交易对"
+            )
+        else:
+            speech = (
+                f"{chain_label} 出现新的报价代币 {quote_symbol}，"
+                f"首个交易对 {pool_name}，流动性 {liquidity:,.0f} 美元"
+            )
     else:
         title = f"新增配对池：{base_symbol}/{quote_symbol}"
         if liquidity >= 1:
@@ -28010,7 +28039,8 @@ def send_quote_pool_desktop_alert(context: dict[str, Any]) -> dict[str, Any]:
     # 「新报价代币 · 新报价代币 · Robinhood」，还把左边的时分秒挤没了。
     if is_new_quote:
         # 首池金额已经在标题里了，卡头再写一遍就是重复。
-        qualifier = "首次作计价"
+        # 股票代币当计价是这一路里最值钱的标签，优先占这个位置。
+        qualifier = f"{tradfi}作计价" if tradfi else "首次作计价"
     else:
         qualifier = f"第 {pair_index} 个" if pair_index > 0 else "新配对"
     return launch_desktop_alert({
@@ -28039,6 +28069,7 @@ def send_quote_pool_desktop_alert(context: dict[str, Any]) -> dict[str, Any]:
                 "dex": dex, "quoteAddress": quote_address, "quoteSymbol": quote_symbol,
                 "baseAddress": base_address, "baseSymbol": base_symbol,
                 "liquidityUsd": liquidity, "pairIndex": pair_index, "verified": verified,
+                "via": via, "tradfi": tradfi, "kolWallet": kol_wallet, "kolUsd": kol_usd,
             },
             ensure_ascii=False,
         )[:1200],
@@ -28047,6 +28078,34 @@ def send_quote_pool_desktop_alert(context: dict[str, Any]) -> dict[str, Any]:
 
 # 同样是模块级注册（轮询线程由 main() 启动，回调本身没有进程依赖）。
 QUOTE_TOKENS.set_alert_callback(send_quote_pool_desktop_alert)
+
+
+def forward_smart_money_buy_to_quote_monitor(event: dict[str, Any]) -> None:
+    """聪明钱买到一个币 → 交给报价代币监控去反查它的计价侧。
+
+    **为什么需要这条旁路**（2026-12-02 用户报的漏）：BSC 上 `米兔` 用 `wXIAOx`
+    （小米股票代币）当计价，池子开在 `geniusfun` 这个 launchpad —— GeckoTerminal
+    的 `/networks/bsc/dexes/geniusfun` 直接 **404**，GMGN 战壕榜 45 条里也没有。
+    上游两条新池源都不认它，`new_pools` 里永远看不到这个池子。
+
+    但聪明钱的买单我们本来就实时看得到。从一笔买单反查「这个币所在的池子拿谁当
+    计价」，就绕开了「上游必须先收录这个 dex」这个前提 —— 这是唯一能覆盖新
+    launchpad 的入口。这里**只入队**，不发请求：它跑在聪明钱的轮询线程上。
+    """
+    try:
+        QUOTE_TOKENS.enqueue_kol_buy(
+            event.get("chain"),
+            event.get("tokenAddress"),
+            symbol=event.get("symbol") or "",
+            wallet=event.get("walletNickname") or "",
+            usd=event.get("paymentUsd") or 0.0,
+        )
+    except Exception:  # 旁路不许影响聪明钱主流程
+        return
+
+
+# 模块级（不是 main() 里）：聪明钱 worker 与 HTTP 同进程，但按项目铁律一律钉在模块级。
+SMART_MONEY_MONITOR.set_token_watch_callback(forward_smart_money_buy_to_quote_monitor)
 
 
 def send_sandwich_detected_desktop_alert(event: dict[str, Any]) -> dict[str, Any]:

@@ -32,9 +32,13 @@ import server
 
 NOW_MS = int(time.time() * 1000)
 WBNB = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"
+USDT = "0x55d398326f99059ff775485246999027b3197955"
 # 一个**不在**白名单里的报价代币地址（ANTB 那一类）。
 QUOTE = "0x38dd2678000000000000000000000000000abcde"
 BASE = "0x1111111111111111111111111111111111111111"
+# 2026-12-02 那次真实漏报的两个地址：米兔（BSC，geniusfun）与它的计价侧 wXIAOx。
+MITU = "0xf8e2f68e4c7c23b72423f40449b8e33aea916ea9"
+WXIAOX = "0x076cf393e701839fc7a5832d2c68aafa235682ae"
 
 
 def pool(
@@ -375,6 +379,124 @@ class GmgnPairGateTests(unittest.TestCase):
             monitor.close()
 
 
+class KolDetectTests(unittest.TestCase):
+    """「聪明钱买入 → 反查它的计价侧」（用户 2026-12-02）。
+
+    起因是一次真实的漏报：BSC 的 `米兔` 用 `wXIAOx`（小米股票代币）当计价，池子开在
+    `geniusfun` 这个 launchpad 上 —— GeckoTerminal 的 `/networks/bsc/dexes/geniusfun`
+    直接 **404**，GMGN 战壕榜也不收。上游两条新池源都不认它，`new_pools` 里永远没有
+    这个池子。但聪明钱的买单我们本来就实时看得到，从买单反查就能覆盖这类 dex。
+
+    同时钉住第二件事：`wXIAOx` 建币 123 天，**股票代币当计价免掉「报价币 ≤30 天」闸**，
+    否则反查出来了也会被判 legacy。
+    """
+
+    def _monitor(self, pair, directory=None):
+        return make_monitor({}, pair=pair, directory=directory)
+
+    def test_tradfi_quote_bypasses_age_gate(self):
+        """本次真实场景：wXIAOx 建币 123 天，但因为它是股票代币，照样要报。"""
+        old = NOW_MS - 123 * 86400 * 1000
+
+        def pair(chain, address):
+            if address.lower() == WXIAOX:
+                return ("ok", USDT, "USDT", old)
+            return ("ok", WXIAOX, "wXIAOx", old)
+
+        monitor, tmp = self._monitor(pair)
+        with tmp:
+            self.assertTrue(
+                monitor.enqueue_kol_buy("bsc", MITU, symbol="米兔", wallet="antiposition", usd=467.4)
+            )
+            hits = monitor.poll_once()
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["kind"], "new-quote")
+            self.assertEqual(hits[0]["quoteSymbol"], "wXIAOx")
+            self.assertEqual(hits[0]["baseSymbol"], "米兔")
+            self.assertEqual(hits[0]["via"], "kol")
+            self.assertEqual(hits[0]["tradfi"], "股票代币")
+            self.assertEqual(hits[0]["kolWallet"], "antiposition")
+            self.assertAlmostEqual(hits[0]["kolUsd"], 467.4, places=1)
+            # 报过之后不再重复。
+            self.assertFalse(monitor.enqueue_kol_buy("bsc", MITU, symbol="米兔"))
+            monitor.close()
+
+    def test_old_non_tradfi_quote_is_silent_but_bookkept(self):
+        """老 meme 第一次被当计价 —— 只记账不弹（用户明确否掉的 PUMP 那一类）。"""
+        old = NOW_MS - 400 * 86400 * 1000
+
+        def pair(chain, address):
+            if address.lower() == QUOTE:
+                return ("ok", USDT, "USDT", old)
+            return ("ok", QUOTE, "ANTB", old)
+
+        monitor, tmp = self._monitor(pair)
+        with tmp:
+            monitor.enqueue_kol_buy("bsc", BASE, symbol="NEW", wallet="x", usd=500)
+            self.assertEqual(monitor.poll_once(), [])
+            row = monitor.store.quote_row("bsc", QUOTE)
+            self.assertIsNotNone(row)
+            self.assertEqual(row["status"], "legacy")
+            self.assertEqual(int(row["alerted_at"] or 0), 0)
+            monitor.close()
+
+    def test_mainstream_quote_is_not_a_signal(self):
+        monitor, tmp = self._monitor(lambda chain, address: ("ok", WBNB, "WBNB", NOW_MS))
+        with tmp:
+            monitor.enqueue_kol_buy("bsc", BASE, symbol="NEW")
+            self.assertEqual(monitor.poll_once(), [])
+            self.assertIsNone(monitor.store.quote_row("bsc", WBNB))
+            monitor.close()
+
+    def test_gmgn_unavailable_is_silent_and_retried(self):
+        # 问不到就什么都不判，而且**不 settle**：下一轮还能再问。
+        monitor, tmp = self._monitor(lambda chain, address: ("unavailable", "", "", 0))
+        with tmp:
+            self.assertTrue(monitor.enqueue_kol_buy("bsc", BASE, symbol="NEW"))
+            self.assertEqual(monitor.poll_once(), [])
+            self.assertIsNone(monitor.store.quote_row("bsc", QUOTE))
+            self.assertTrue(monitor.enqueue_kol_buy("bsc", BASE, symbol="NEW"))
+            monitor.close()
+
+    def test_unsupported_chain_settles_immediately(self):
+        # GMGN 明确不认这条链 → 不用重试，直接放弃这一笔。
+        monitor, tmp = self._monitor(lambda chain, address: ("unsupported", "", "", 0))
+        with tmp:
+            self.assertTrue(monitor.enqueue_kol_buy("bsc", BASE, symbol="NEW"))
+            self.assertEqual(monitor.poll_once(), [])
+            self.assertFalse(monitor.enqueue_kol_buy("bsc", BASE, symbol="NEW"))
+            monitor.close()
+
+    def test_retry_gives_up_after_max_attempts(self):
+        monitor, tmp = self._monitor(lambda chain, address: ("unavailable", "", "", 0))
+        with tmp:
+            for _ in range(QTM.QUOTE_KOL_MAX_ATTEMPTS):
+                monitor.enqueue_kol_buy("bsc", BASE, symbol="NEW")
+                monitor.poll_once()
+            # 用完次数后不再入队（避免 429 期被同一笔反复打）。
+            self.assertFalse(monitor.enqueue_kol_buy("bsc", BASE, symbol="NEW"))
+            monitor.close()
+
+    def test_already_alerted_quote_is_not_repeated(self):
+        monitor, tmp = self._monitor(lambda chain, address: ("ok", QUOTE, "ANTB", NOW_MS))
+        with tmp:
+            monitor.enqueue_kol_buy("bsc", BASE, symbol="NEW")
+            self.assertEqual(len(monitor.poll_once()), 1)
+            # 换一个标的币、同一个报价币 → 不重复报。
+            other = "0x2222222222222222222222222222222222222222"
+            monitor.enqueue_kol_buy("bsc", other, symbol="NEW2")
+            self.assertEqual(monitor.poll_once(), [])
+            monitor.close()
+
+    def test_toggle_off_drops_everything(self):
+        monitor, tmp = make_monitor({}, pair=lambda c, a: ("ok", QUOTE, "ANTB", NOW_MS))
+        with tmp:
+            with patch.object(QTM, "QUOTE_KOL_DETECT", False):
+                self.assertFalse(monitor.enqueue_kol_buy("bsc", BASE, symbol="NEW"))
+            self.assertEqual(monitor.poll_once(), [])
+            monitor.close()
+
+
 class AlertFormatTests(unittest.TestCase):
     def _capture(self, context):
         with patch.object(server, "launch_desktop_alert", side_effect=lambda payload: payload):
@@ -411,6 +533,32 @@ class AlertFormatTests(unittest.TestCase):
             }
         )
         self.assertIn("历史未核实", payload["body"])
+
+    def test_kol_detected_card_says_who_found_it(self):
+        """聪明钱反查出来的那条：**没有池子数据**，措辞不能假装有。"""
+        payload = self._capture(
+            {
+                "kind": "new-quote", "chain": "bsc", "via": "kol",
+                "quoteSymbol": "wXIAOx", "quoteAddress": WXIAOX,
+                "baseSymbol": "米兔", "baseAddress": MITU,
+                "poolName": "米兔 / wXIAOx", "liquidityUsd": 0.0,
+                "createdAt": 0, "verified": True, "tradfi": "股票代币",
+                "kolWallet": "antiposition", "kolUsd": 467.4,
+            }
+        )
+        self.assertEqual(payload["kind"], "新报价代币")
+        self.assertIn("wXIAOx", payload["title"])
+        self.assertIn("米兔", payload["title"])
+        self.assertIn("股票代币当计价", payload["body"])
+        self.assertIn("antiposition", payload["body"])
+        self.assertIn("$467", payload["body"])
+        # 绝不能出现「流动性 $0」/「尚未注入」这种把「没收录」说成「池子是空的」的话。
+        self.assertNotIn("流动性 $0", payload["body"])
+        self.assertNotIn("尚未注入", payload["body"])
+        self.assertNotIn("首池", payload["body"])
+        self.assertEqual(payload["priority"], "股票代币作计价")
+        self.assertLessEqual(len(payload["body"]), 180)
+        self.assertLessEqual(len(payload["priority"]), 18)
 
     def test_new_pool_title_uses_pair(self):
         payload = self._capture(
