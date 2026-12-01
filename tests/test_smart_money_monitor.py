@@ -49,6 +49,8 @@ ELYSIUM_0X9_WALLET = "0x95657b8a4b37caa05e4b74bdb48c7e3f094c85dc"    # 用户取
 ELYSIUM_ANTPOSITIONS_WALLET = "0xa83b73f5644cde337b61da79589f10ea15548811"  # antiposition
 ELYSIUM_MOJOPPG_WALLET = "0xe0e8c1d735698060477e79a8e4c20276fc2ec7a7"      # mojoppg
 ELYSIUM_NIGHTWING_WALLET = "0x395e9b25043842dde5bcdfe18ec125bde88067f5"    # nightwing
+#: yeon 的 EVM 钱包（用户 2026-12-01）：ETH/BSC 上是 EIP-7702 委托账户。
+YEON_EVM_WALLET = "0x54d209d9d224a615e0e5f0476644886897b75e45"
 ROBINHOOD_PLAIN_WALLET = "0xe28601398a5448d1147e6e8b0e0c6d686f0d216d"
 AFENG_WALLET = "0xbf004bff64725914ee36d03b87d6965b0ced4903"
 COWBOY_WALLET = "0xe1e3252b8b2f9bf2a8335389ba8ee62e6ea29407"
@@ -866,6 +868,31 @@ class SmartMoneyMonitorTests(unittest.TestCase):
                 seeded.store.wallet("robinhood", CRYPTO_CHARMING_WALLET)["alertThresholdUsd"],
                 50,
             )
+        finally:
+            seeded.close()
+
+    def test_yeon_evm_wallet_seeded_on_four_chains_at_100u(self):
+        """用户 2026-12-01：「KOL yeon 的 evm 地址」「阈值 100U」。
+
+        四条链 nonce 全非零（ETH 1077 / BSC 3775 / Base 1195 / Robinhood 1154），
+        所以四条都挂；**Elysium 不挂**（那条链 nonce 0，且只认点名）。
+        这个地址在 ETH/BSC 上是 EIP-7702 委托账户 —— 别因为「看起来是合约」就跳过。
+        """
+
+        seeded = SmartMoneyMonitor(Path(self.tmp.name) / "yeon.sqlite", seed_defaults=True)
+        try:
+            rows = [row for row in seeded.store.list_wallets()
+                    if row["address"] == YEON_EVM_WALLET]
+            self.assertEqual(
+                sorted(row["chain"] for row in rows),
+                ["base", "bsc", "ethereum", "robinhood"],
+            )
+            for row in rows:
+                with self.subTest(chain=row["chain"]):
+                    self.assertEqual(row["nickname"], "yeon·EVM")
+                    self.assertEqual(row["alertThresholdUsd"], 100)
+                    self.assertTrue(row["enabled"])
+                    self.assertEqual(row["sourceKind"], "seed")
         finally:
             seeded.close()
 

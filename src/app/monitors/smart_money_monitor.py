@@ -1073,6 +1073,39 @@ DEFAULT_SMART_MONEY_SEEDS = DEFAULT_SMART_MONEY_SEEDS + tuple(
 )
 
 # ---------------------------------------------------------------------------
+# yeon（用户 2026-12-01 22:14：「KOL yeon 的 evm 地址」「阈值 100U」）
+#
+# 链上核验（2026-12-01 22:15，四条链 nonce 全非零，都挂上）：
+#   ethereum  1,077 / 0.0199 ETH      bsc  3,775 / 0.7797 BNB
+#   base      1,195 / 0.6534 ETH      robinhood 1,154 / 0.3104
+# 这条地址在 ETH/BSC 上是 **EIP-7702 委托**（`eth_getCode` 回 0xef0100 + 20 字节，
+# 指向 0xe40ccb2d…，即智能账户），Base 上还是裸 EOA。别被「它是合约」吓到：
+# 交易发起方仍是这个地址本身，`eth_getLogs` / 按 from 扫区块照常能抓到它的买单。
+# Elysium 上 nonce 0、余额 0 —— 没有活动，所以不挂那条链（那条链本来就只认点名）。
+# ---------------------------------------------------------------------------
+YEON_EVM_WALLET = "0x54d209d9d224a615e0e5f0476644886897b75e45"
+
+DEFAULT_SMART_MONEY_SEEDS = DEFAULT_SMART_MONEY_SEEDS + (
+    {
+        "address": YEON_EVM_WALLET,
+        "nickname": "yeon·EVM",
+        "sourceName": "用户点名 · KOL（EVM）",
+        "sourceUrl": f"https://gmgn.ai/bsc/address/{YEON_EVM_WALLET}",
+        "sourceEvidence": (
+            "用户 2026-12-01 22:14：「KOL yeon 的 evm 地址：0x54d209…5e45」，"
+            "22:14 追一句「阈值 100U」。"
+            "链上核验：四条链 nonce 全非零且都是本人主钱包量级"
+            "（ETH 1,077 / BSC 3,775 / Base 1,195 / Robinhood 1,154），"
+            "余额 0.02 ETH / 0.78 BNB / 0.65 ETH / 0.31 —— 不是空号。"
+            "ETH/BSC 上是 EIP-7702 委托账户（code=0xef0100…），交易发起方仍是该地址，"
+            "按 from 扫区块不受影响。Elysium nonce 0，故不挂那条链。"
+        ),
+        "chains": ("bsc", "ethereum", "base", "robinhood"),
+        "alertThresholdUsd": 100.0,
+    },
+)
+
+# ---------------------------------------------------------------------------
 # Elysium 聪明钱（用户 2026-11-09 点名，并明确「只监控他们在 elysium 的」）
 #
 # Elysium 这里指 **Kinetiq** 的 Arbitrum Orbit L2：结算层是 HyperEVM，主网 chainId
