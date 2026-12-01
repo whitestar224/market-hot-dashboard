@@ -115,7 +115,9 @@ DEFAULT_SMART_MONEY_SEEDS = (
         ),
         "chains": ("elysium",),
         # 2026-11-15 17:30：与其它四链一起 100U → 50U（每日首单后 5.8 → 6.0 条/天）。
-        "alertThresholdUsd": 50.0,
+        # 2026-12-01 20:39 用户要求「elysium 的阈值都设置为 100U」，这条链单独回到 100U
+        # —— 其它四链仍是 50U，别顺手一起改。
+        "alertThresholdUsd": 100.0,
     },
     # ------------------------------------------------------------------
     # CryptoCharming 的两个 Solana 公开钱包（用户 2026-11-12 提供）
@@ -1090,19 +1092,50 @@ DEFAULT_SMART_MONEY_SEEDS = DEFAULT_SMART_MONEY_SEEDS + tuple(
 #   f907…6d4c：0.73×18（0.01 HYPE 试探单）/ 12 / 18 / 24×5 / 37×2 / 73×3 / 98 /
 #               122×6 / 146×3 / 171×4 / 220×2 / 244×3 / 366×2 / 494×2 / 732
 #
-# 取 **500U**（≈6.8 HYPE）：落在这条链「真正建仓」的量级上，约 9 条/3.3 小时
-# （≈2~3 条/小时）。定 200U 会到 ~7 条/小时，把 0.73U 那种试探单之外的小额补仓也
-# 全弹出来，反而盖住真正要看的那几笔。用户可在面板里按钱包逐个改（改过之后 seed
-# 不再覆盖已入库的行）。
+# 阈值**每 (链, 地址) 一份**，全部由用户在面板/对话里逐个指定，seed 只负责
+# 「新建这一行」以及「这行还是默认 10000U 时补一次」—— 调过的不动。
+# 2026-12-01 20:39 用户拍板：「elysium 的阈值都设置为 100U」—— 这条链上五支
+# 钱包统一 100U（casino 原 150、panz.hl 原 250、CryptoCharming 原 50，一起归到 100）。
 # ---------------------------------------------------------------------------
-ELYSIUM_SMART_MONEY_WALLETS: tuple[tuple[str, str], ...] = (
+ELYSIUM_SMART_MONEY_WALLETS: tuple[tuple[str, str, float], ...] = (
     # 昵称带上链名：弹窗标题是「KOL <昵称> 买入 X」，只写「追踪 · 7b3d…8d61」看不出
-    # 这是哪条链的人，写成「Elysium 聪明钱 · …」既点名身份又能一眼分清链。
-    # 7b3d 这条用户 2026-11-10 给出了真名「名字是casino」，所以直接用它当昵称 ——
-    # 占位式的「Elysium 聪明钱 · 7b3d…8d61」在弹窗里等于没有名字。
-    ("0x7b3d8e939ee08b52d06ab5e6f85791a6007e8d61", "casino"),
-    ("0xf907877022b1e61232aca00661d6fb629b356d4c", "Elysium 聪明钱 · f907…6d4c"),
+    # 这是哪条链的人。但用户点到名的（casino / panz.hl / 0x9 / antiposition / mojoppg）
+    # 一律直接用真名 —— 占位式的「Elysium 聪明钱 · f907…6d4c」在弹窗里等于没有名字。
+    #
+    # 7b3d 这条用户 2026-11-10 给出了真名「名字是casino」。
+    ("0x7b3d8e939ee08b52d06ab5e6f85791a6007e8d61", "casino", 100.0),
+    ("0xf907877022b1e61232aca00661d6fb629b356d4c", "panz.hl", 100.0),
+    # 2026-12-01 用户点名：「Elysium 的聪明钱地址 0x9565…85dc，就叫 0x9」「阈值 100U」。
+    # 链上核验：chainId 99901，EOA（非合约），nonce 121，余额 28.4193 HYPE。
+    ("0x95657b8a4b37caa05e4b74bdb48c7e3f094c85dc", "0x9", 100.0),
+    # 2026-12-01 用户点名：「0xa83b…8811，antpositions 在 elysium 的买入也要做监控，
+    # 阈值也是 100U」。链上核验：chainId 99901，EOA（非合约），nonce 80，余额 15.9949 HYPE。
+    # 这个地址 BSC 那边早就在盯（见上方 ANTIPOSITION_WALLET，昵称 antiposition、
+    # 阈值 300U）；Elysium 单开一行是因为来源不同（BSC 那条写着「BSC 聪明钱」），
+    # 昵称**沿用 antiposition**，免得面板里看着像两个人。
+    ("0xa83b73f5644cde337b61da79589f10ea15548811", "antiposition", 100.0),
+    # 2026-12-01 用户点名：「0xe0e8…c7a7，这个也是 elysium 的聪明钱地址，KOL 是 mojoppg」。
+    # 链上核验：chainId 99901，EOA（非合约），nonce 519，余额 6.3939 HYPE。
+    ("0xe0e8c1d735698060477e79a8e4c20276fc2ec7a7", "mojoppg", 100.0),
 )
+
+#: 改过名的老种子：``seed_wallets`` 走 ``INSERT OR IGNORE``，**改代码里的昵称对已入库
+#: 的行无效**。必须显式声明要认领的旧标签对，交给
+#: :meth:`SmartMoneyStore.repair_legacy_seed_labels` 在启动时改掉。
+#: 只列真正是占位标签的那些 —— 用户在面板里手改过的昵称对不上，不会被覆盖。
+ELYSIUM_LEGACY_SEED_LABELS: dict[str, tuple[tuple[str, str], ...]] = {
+    # 2026-12-01 用户给出真名「叫 panz.hl」（原占位式「Elysium 聪明钱 · f907…6d4c」）。
+    "0xf907877022b1e61232aca00661d6fb629b356d4c": (
+        ("Elysium 聪明钱 · f907…6d4c", "Elysium 聪明钱（用户点名）"),
+    ),
+    # antiposition 的 Elysium 行第一次入库时昵称写成了「AntPositions」（大小写不同），
+    # 而 BSC 那边叫「antiposition」—— 同一个地址两个写法在面板里像两个人。这里认领
+    # 那个错写的标签，重启后统一成小写。**只认领 (昵称, 来源) 这一对**，BSC/ETH/Base
+    # 三行的昵称是 antiposition，对不上，不会被顺带改掉。
+    "0xa83b73f5644cde337b61da79589f10ea15548811": (
+        ("AntPositions", "Elysium 聪明钱（用户点名）"),
+    ),
+}
 
 DEFAULT_SMART_MONEY_SEEDS = DEFAULT_SMART_MONEY_SEEDS + tuple(
     {
@@ -1111,16 +1144,18 @@ DEFAULT_SMART_MONEY_SEEDS = DEFAULT_SMART_MONEY_SEEDS + tuple(
         "sourceName": "Elysium 聪明钱（用户点名）",
         "sourceUrl": f"https://elysium.kinetiq.xyz/explorer/address/{address}",
         "sourceEvidence": (
-            "用户 2026-11-09 直接给出地址，要求「像之前的聪明钱一样做买入弹窗」，"
+            "用户在对话里逐个点名给出地址，要求「像之前的聪明钱一样做买入弹窗」，"
             "并明确只盯它在 Elysium 链上的动作（不要扩展到 ETH/BSC/Base/Robinhood）。"
-            "链上核验：Elysium 主网（chainId 99901）EOA，nonce 非零、余额数百 HYPE，"
-            "确有真实交易。阈值 200U 为「HYPE 计价、单笔几十~几百 U」的量级估算。"
+            "链上核验：Elysium 主网（chainId 99901）EOA，nonce 非零、余额数十~数百 HYPE，"
+            f"确有真实交易。阈值 {threshold:.0f}U —— 2026-12-01 用户拍板「elysium 的"
+            "阈值都设置为 100U」。"
         ),
         # 只有这一条链 —— 用户明确要求不要扩散到其它 EVM 链。
         "chains": ("elysium",),
-        "alertThresholdUsd": 500.0,
+        "alertThresholdUsd": threshold,
+        "legacyLabels": ELYSIUM_LEGACY_SEED_LABELS.get(address, ()),
     }
-    for address, nickname in ELYSIUM_SMART_MONEY_WALLETS
+    for address, nickname, threshold in ELYSIUM_SMART_MONEY_WALLETS
 )
 # ---------------------------------------------------------------------------
 # 2026-11-17 第三批点名（用户连发 6 条消息，一次给了一整套人）：
@@ -2139,6 +2174,47 @@ class SmartMoneyStore:
             self.conn.commit()
         return updated
 
+    def force_seed_thresholds(self, rows: tuple[dict[str, Any], ...], *, key: str) -> int:
+        """**一次性**把若干种子行的阈值强制改成种子里写的值（连用户调过的也改）。
+
+        :meth:`apply_seed_thresholds` 故意只碰「阈值还等于全局默认 10000U」的行，
+        所以任何被调过的行永远推不动 —— 这是为了保护面板里的手动设置。但有时用户
+        会直接下一条**统一口径**的指令（2026-12-01 20:39：「elysium 的阈值都设置为
+        100U」，而那一链上原本是 150 / 250 / 50 混着的），这时需要一次强制覆盖。
+
+        用 ``cursors`` 里的一枚标记做**一次性**语义：同一个 ``key`` 只生效一次。
+        之后用户再在面板里改任何一支，后续启动都不会把它冲回去 —— 否则「统一口径」
+        会变成「每次开机都回滚用户的手动设置」，那是更坏的行为。
+
+        返回实际改动的行数（已生效过则返回 0 且完全不碰库）。
+        """
+
+        stamp_key = f"seed-threshold-force:{key}"
+        if self.cursor(stamp_key):
+            return 0
+        now = _now_ms()
+        updated = 0
+        with self.lock:
+            for row in rows:
+                if row.get("alertThresholdUsd") is None:
+                    continue
+                target = max(0.0, float(row["alertThresholdUsd"]))
+                cursor = self.conn.execute(
+                    """
+                    UPDATE wallets
+                    SET alert_threshold_usd = ?, updated_at = ?
+                    WHERE source_kind = 'seed'
+                      AND lower(address) = ?
+                      AND chain = ?
+                      AND alert_threshold_usd != ?
+                    """,
+                    (target, now, str(row["address"]).casefold(), row["chain"], target),
+                )
+                updated += max(0, int(cursor.rowcount or 0))
+            self.conn.commit()
+        self.set_cursor(stamp_key, now)
+        return updated
+
     def repair_legacy_seed_labels(self, rows: tuple[dict[str, Any], ...]) -> int:
         """Apply verified per-wallet labels without touching user-edited records.
 
@@ -2881,6 +2957,14 @@ class SmartMoneyMonitor:
         # 阈值不能靠 INSERT OR IGNORE 生效（已存在的行原样保留），单独推一次：
         # 只改「还是默认 10000U」的种子行，用户调过的不动。
         self.store.apply_seed_thresholds(rows)
+        # 「统一口径」的一次性强制覆盖（见 force_seed_thresholds 的注释）：
+        # 2026-12-01 用户拍板「elysium 的阈值都设置为 100U」，而那一链原本是
+        # 150 / 250 / 50 混着的 —— apply_seed_thresholds 推不动，得强制一次。
+        # 用固定 key 做一次性语义，之后用户再调不会被每次启动回滚。
+        self.store.force_seed_thresholds(
+            [row for row in rows if row["chain"] == "elysium"],
+            key="2026-12-01-elysium-100u",
+        )
         return inserted
 
     def set_alert_callback(self, callback: Callable[[dict[str, Any]], Any] | None) -> None:

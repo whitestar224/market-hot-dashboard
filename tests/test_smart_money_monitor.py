@@ -43,6 +43,11 @@ BONK_GUY_EVM_WALLET = "0x0a6ebed0155edb4b21d92ad02897a626cd90119e"
 BONK_GUY_SOL_WALLET = "2heJbC32Tpfcb3nbUb5ER61K11FGZVfVGtVnDm6LDogF"
 BONK_GUY_USELESS_WALLET = "5M8ACGKEXG1ojKDTMH3sMqhTihTgHYMSsZc6W8i7QW3Y"
 CRYPTO_CHARMING_WALLET = "0xcc291dcd83bd9f2600cca4d65ae3b724eaf4f5a9"
+#: Elysium 聪明钱（用户 2026-12-01 逐个点名，全部只挂 elysium 单链、阈值 100U）。
+ELYSIUM_F907_WALLET = "0xf907877022b1e61232aca00661d6fb629b356d4c"   # 用户取名 panz.hl
+ELYSIUM_0X9_WALLET = "0x95657b8a4b37caa05e4b74bdb48c7e3f094c85dc"    # 用户取名 0x9
+ELYSIUM_ANTPOSITIONS_WALLET = "0xa83b73f5644cde337b61da79589f10ea15548811"  # antiposition
+ELYSIUM_MOJOPPG_WALLET = "0xe0e8c1d735698060477e79a8e4c20276fc2ec7a7"      # mojoppg
 ROBINHOOD_PLAIN_WALLET = "0xe28601398a5448d1147e6e8b0e0c6d686f0d216d"
 AFENG_WALLET = "0xbf004bff64725914ee36d03b87d6965b0ced4903"
 COWBOY_WALLET = "0xe1e3252b8b2f9bf2a8335389ba8ee62e6ea29407"
@@ -754,12 +759,13 @@ class SmartMoneyMonitorTests(unittest.TestCase):
                 {"ethereum", "bsc", "base", "robinhood", "elysium", "solana"},
             )
             # elysium 是「只对点名地址开启」的链：不能因为加了这条链，就把所有种子
-            # 钱包都复制一份过去（那会把 30 多个地址全拖进每轮轮询）。目前只有三行 ——
-            # 两个 Elysium 聪明钱 + 用户点名要盯 elysium 的 CryptoCharming。
+            # 钱包都复制一份过去（那会把 30 多个地址全拖进每轮轮询）。目前只有四行 ——
+            # 三个 Elysium 聪明钱（casino / panz.hl / 0x9）+ 用户点名要盯 elysium 的
+            # CryptoCharming。
             elysium_rows = [row for row in rows if row["chain"] == "elysium"]
             self.assertEqual(
                 {row["address"] for row in elysium_rows},
-                {address for address, _nickname in ELYSIUM_SMART_MONEY_WALLETS}
+                {address for address, _nickname, _threshold in ELYSIUM_SMART_MONEY_WALLETS}
                 | {CRYPTO_CHARMING_WALLET},
             )
             by_address = {}
@@ -794,6 +800,73 @@ class SmartMoneyMonitorTests(unittest.TestCase):
         finally:
             seeded.close()
 
+    def test_elysium_named_wallets_and_100u_threshold(self):
+        """2026-12-01 用户点名：新增 ``0x9``(0x9565…) 与 ``AntPositions``(0xa83b…)，
+        把 ``0xf907…6d4c`` 从占位标签改成真名 ``panz.hl``，并拍板
+        **「elysium 的阈值都设置为 100U」**。
+
+        改名这一步**必须走 ``repair_legacy_seed_labels``**：``seed_wallets`` 是
+        ``INSERT OR IGNORE``，只改代码里的昵称对已入库的行无效。这里预先塞一行旧
+        标签 + 一个用户调过的阈值，验证「昵称被改掉、阈值按新口径归到 100」。
+        """
+
+        database = Path(self.tmp.name) / "elysium-named.sqlite"
+        store = SmartMoneyStore(database)
+        try:
+            store.upsert_wallet(
+                "elysium", ELYSIUM_F907_WALLET,
+                nickname="Elysium 聪明钱 · f907…6d4c",
+                source_name="Elysium 聪明钱（用户点名）",
+                source_kind="seed",
+            )
+            tuned = store.wallet("elysium", ELYSIUM_F907_WALLET)
+            store.save_wallet(tuned["id"], alert_threshold_usd=250.0)
+        finally:
+            store.close()
+
+        seeded = SmartMoneyMonitor(database, seed_defaults=True)
+        try:
+            # 老地址：昵称改成真名。
+            self.assertEqual(
+                seeded.store.wallet("elysium", ELYSIUM_F907_WALLET)["nickname"], "panz.hl"
+            )
+            for address, nickname in (
+                (ELYSIUM_0X9_WALLET, "0x9"),
+                # antiposition 的地址 BSC 那边早就在盯（昵称同一个），Elysium 单开
+                # 一行只是因为来源不同 —— 所以这里断言两条链都在，而不是只有 elysium。
+                (ELYSIUM_ANTPOSITIONS_WALLET, "antiposition"),
+                (ELYSIUM_MOJOPPG_WALLET, "mojoppg"),
+            ):
+                with self.subTest(address=address):
+                    row = seeded.store.wallet("elysium", address)
+                    self.assertTrue(row)
+                    self.assertEqual(row["nickname"], nickname)
+                    self.assertEqual(row["sourceKind"], "seed")
+                    self.assertTrue(row["enabled"])
+                    expected_chains = (
+                        ["bsc", "elysium"] if address == ELYSIUM_ANTPOSITIONS_WALLET else ["elysium"]
+                    )
+                    # 只该挂点名的链 —— 别扩散到四条 EVM 链去白扫。
+                    self.assertEqual(
+                        sorted(r["chain"] for r in seeded.store.list_wallets()
+                               if r["address"] == address),
+                        expected_chains,
+                    )
+            # 「elysium 的阈值都设置为 100U」：这一链上每一支（含 CryptoCharming 的
+            # elysium 孪生行）都是 100，且被用户调过的行也得归到 100。
+            elysium_thresholds = {
+                row["address"]: row["alertThresholdUsd"]
+                for row in seeded.store.list_wallets() if row["chain"] == "elysium"
+            }
+            self.assertEqual(set(elysium_thresholds.values()), {100})
+            # CryptoCharming 的其它四链是 50U，别被这轮 elysium 调整带偏。
+            self.assertEqual(
+                seeded.store.wallet("robinhood", CRYPTO_CHARMING_WALLET)["alertThresholdUsd"],
+                50,
+            )
+        finally:
+            seeded.close()
+
     def test_crypto_charming_seed_is_monitored_on_robinhood(self):
         seeded = SmartMoneyMonitor(Path(self.tmp.name) / "charming.sqlite", seed_defaults=True)
         try:
@@ -821,8 +894,9 @@ class SmartMoneyMonitorTests(unittest.TestCase):
             self.assertTrue(elysium_row)
             # 来源必须写清楚是后来点名的 Elysium，不能沿用 Robinhood 那条的来源。
             self.assertEqual(elysium_row["sourceName"], "用户点名 · Elysium 链")
-            # 与其它四链同档，2026-11-15 17:30 一起降到 50U。
-            self.assertEqual(elysium_row["alertThresholdUsd"], 50)
+            # 2026-11-15 17:30 曾与其它四链一起降到 50U；2026-12-01 20:39 用户拍板
+            # 「elysium 的阈值都设置为 100U」，这条链单独回到 100U（其它四链仍 50U）。
+            self.assertEqual(elysium_row["alertThresholdUsd"], 100)
             self.assertTrue(elysium_row["enabled"])
         finally:
             seeded.close()
