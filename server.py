@@ -27962,7 +27962,11 @@ def send_quote_pool_desktop_alert(context: dict[str, Any]) -> dict[str, Any]:
         return value.lower() if value.lower().startswith("0x") else value
 
     if is_new_quote:
+        # 标题必须写清「谁的报价」。只写「新报价代币：ORANGE」会被读成「ORANGE 本身是
+        # 计价单位」，而 ORANGE 自己的交易对是 SOL（2026-12-01 用户就是这么误读的）。
         title = f"新报价代币：{quote_symbol}"
+        if base_symbol and base_symbol.upper() != quote_symbol.upper():
+            title = f"{title} · {base_symbol} 的报价"
         if liquidity >= 1:
             title = f"{title} · 首池 ${liquidity:,.0f}"
         body_parts = [chain_label]

@@ -63,16 +63,16 @@ def pool(
     }
 
 
-def make_monitor(rows_by_chain, *, lookup=None, chains=("bsc",), directory=None):
+def make_monitor(rows_by_chain, *, pair=None, chains=("bsc",), directory=None):
     # Windows 上 sqlite 句柄偶尔要等 GC 才放，清理失败不该让测试红。
     tmp = directory or TemporaryDirectory(ignore_cleanup_errors=True)
     monitor = QTM.QuoteTokenMonitor(
         _Path(tmp.name) / "quote.sqlite",
         chains=chains,
         fetcher=lambda chain: list(rows_by_chain.get(chain) or []),
-        # 默认反查回答「它就是现在才第一次当计价侧」。真实的 429 熔断由
-        # ``lookup=None`` 那条用例单独验（那时必须**不弹**）。
-        pool_lookup=lookup or (lambda chain, address: NOW_MS),
+        # 默认让 GMGN 闸「不参与」（unsupported = 这条链 GMGN 没有），大多数用例验的
+        # 是闸后面的逻辑；闸本身由 ``GmgnPairGateTests`` / ``QuoteAgeTests`` 单独验。
+        pair_lookup=pair or (lambda chain, address: ("unsupported", "", "", 0)),
     )
     return monitor, tmp
 
@@ -145,7 +145,8 @@ class DecisionTests(unittest.TestCase):
     def test_first_cycle_still_rejects_old_quote_token(self):
         # 首轮同样要过三层闸：反查说它一个月前就当过计价侧 → 不报。
         monitor, tmp = make_monitor(
-            {"bsc": [pool()]}, lookup=lambda chain, address: NOW_MS - 30 * 86400 * 1000
+            {"bsc": [pool()]},
+            pair=lambda chain, address: ("ok", QUOTE, "ANTB", NOW_MS - 60 * 86400 * 1000),
         )
         with tmp:
             self.assertEqual(monitor.poll_once(), [])
@@ -240,41 +241,37 @@ class DecisionTests(unittest.TestCase):
             self.assertEqual(monitor.poll_once(), [])
             monitor.close()
 
-    def test_reverse_lookup_marks_legacy_token(self):
-        # 反查说「它 3 天前就当过计价侧」→ 不算新报价代币，只入库。
+    def test_ancient_quote_token_is_legacy(self):
+        # GMGN 说这个报价币两个月前就建了 → 不是「新报价代币」，只入库。
+        old = NOW_MS - 60 * 86400 * 1000
         monitor, tmp = make_monitor(
-            {"bsc": []}, lookup=lambda chain, address: NOW_MS - 3 * 86400 * 1000
+            {"bsc": []}, pair=lambda chain, address: ("ok", QUOTE, "ANTB", old)
         )
         with tmp:
-            monitor.poll_once()
             monitor._fetch_chain = lambda chain: [pool()]
             self.assertEqual(monitor.poll_once(), [])
             self.assertEqual(monitor.store.quote_row("bsc", QUOTE)["status"], "legacy")
             monitor.close()
 
-    def test_lookup_unavailable_never_alerts_until_verified(self):
-        """反查没做成就不许弹（2026-12-01 用户对着误报问「之前就有了啊」）。
+    def test_gmgn_unavailable_never_alerts_until_verified(self):
+        """GMGN 查不到就不许弹（2026-12-01 用户对着误报问「之前就有了啊」）。
 
-        这是**故意 fail-closed**：拿不到历史就先记 ``pending``，等下一个池子重试反查，
-        核实成 ``new`` 才补一条「新报价代币」。
+        **故意 fail-closed**：拿不到就什么都不判定、也不落库，等下一轮（同一个池子还在
+        `new_pools` 里）再问；问到「是新币」才弹一条。
         """
-        monitor, tmp = make_monitor({"bsc": []}, lookup=lambda chain, address: None)
+        monitor, tmp = make_monitor(
+            {"bsc": []}, pair=lambda chain, address: ("unavailable", "", "", 0)
+        )
         with tmp:
-            monitor.poll_once()
             monitor._fetch_chain = lambda chain: [pool("0x" + "1" * 40)]
             self.assertEqual(monitor.poll_once(), [])
-            self.assertEqual(monitor.store.quote_row("bsc", QUOTE)["status"], "pending")
+            self.assertIsNone(monitor.store.quote_row("bsc", QUOTE))
 
-            # 第二个池子 + 反查恢复 → 这时才补报，而且仍是「新报价代币」
-            monitor.pool_lookup = lambda chain, address: NOW_MS - 60 * 1000
-            monitor._fetch_chain = lambda chain: [
-                pool("0x" + "2" * 40, name="V2 / ANTB", liquidity=900.0)
-            ]
+            # GMGN 恢复 → 同一批数据再来，这时才报
+            monitor.pair_resolver = lambda chain, address: ("ok", QUOTE, "ANTB", NOW_MS)
             hits = monitor.poll_once()
             self.assertEqual([hit["kind"] for hit in hits], ["new-quote"])
-            row = monitor.store.quote_row("bsc", QUOTE)
-            self.assertEqual(row["status"], "new")
-            self.assertEqual(row["verified"], 1)
+            self.assertEqual(monitor.store.quote_row("bsc", QUOTE)["status"], "new")
             monitor.close()
 
     def test_legacy_quote_token_only_reports_big_pools(self):
@@ -284,7 +281,8 @@ class DecisionTests(unittest.TestCase):
         出现的报价代币」被当成第 1 个配对池弹了出来 —— 而 PUMP 早在当计价单位。
         """
         monitor, tmp = make_monitor(
-            {"bsc": []}, lookup=lambda chain, address: NOW_MS - 30 * 86400 * 1000
+            {"bsc": []},
+            pair=lambda chain, address: ("ok", QUOTE, "ANTB", NOW_MS - 60 * 86400 * 1000),
         )
         with tmp:
             monitor.set_pool_alerts_enabled(True)
@@ -337,6 +335,43 @@ class DecisionTests(unittest.TestCase):
             self.assertIn("bsc", status["chainErrors"])
             # 失败那轮**不算**基线：下一轮仍按「首轮」处理，绝不把突发当新币炸出来。
             self.assertFalse(status["firstCycleDone"]["bsc"])
+            monitor.close()
+
+
+class GmgnPairGateTests(unittest.TestCase):
+    """GMGN 的 pair 闸（用户 2026-12-01：「用 GMGN 的 pair」）。
+
+    GT 说某个池子的计价侧是 X 不算数 —— pump.fun / fourmeme 允许任意两个币开池。
+    必须 GMGN 说「这个**标的币**的交易对就是 X」才算。
+    """
+
+    def test_mismatch_is_silent(self):
+        # GMGN 说这个标的币的交易对是 WBNB，不是我们的报价币 → 不报。
+        monitor, tmp = make_monitor(
+            {"bsc": [pool()]}, pair=lambda chain, base: ("ok", WBNB, "WBNB", NOW_MS)
+        )
+        with tmp:
+            self.assertEqual(monitor.poll_once(), [])
+            self.assertIsNone(monitor.store.quote_row("bsc", QUOTE))
+            monitor.close()
+
+    def test_match_alerts(self):
+        monitor, tmp = make_monitor(
+            {"bsc": [pool()]}, pair=lambda chain, base: ("ok", QUOTE, "ANTB", NOW_MS)
+        )
+        with tmp:
+            hits = monitor.poll_once()
+            self.assertEqual([hit["kind"] for hit in hits], ["new-quote"])
+            monitor.close()
+
+    def test_unavailable_is_silent_and_does_not_poison_store(self):
+        # GMGN 429/超时 → 不判定、**也不落库**，下一轮还能重新判。
+        monitor, tmp = make_monitor(
+            {"bsc": [pool()]}, pair=lambda chain, base: ("unavailable", "", "", 0)
+        )
+        with tmp:
+            self.assertEqual(monitor.poll_once(), [])
+            self.assertIsNone(monitor.store.quote_row("bsc", QUOTE))
             monitor.close()
 
 

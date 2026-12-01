@@ -46,17 +46,20 @@ BSC 实测 ≈228 池/小时，其中流动性中位数只有 $2,575、≥$5k �
 sqlite，不碰主库、不用 `AUTH_DB_LOCK`），只有少数强信号弹窗：
 
 * 新报价代币**首次出现** → 一条（要求池子已有流动性）；
-* 之后每个报价代币的**前 3 个**配对池各一条（要求流动性 ≥ $500）；
-* 第 4 个起只报建池流动性 ≥ $20k 的；
+* 「已有计价单位又开了个新配对池」默认**不报**（:data:`QUOTE_POOL_ALERTS`）；
 * 每小时总量上限 :data:`QUOTE_MAX_PER_HOUR`，超出的只入库不弹。
 
 ## 429 是常态
 
-GeckoTerminal 免费档大约 30 次/分钟，实测连着打四个链就会吃 429（`error_code: 429`）。
-所以：请求之间用 :class:`_Throttle` 强制间隔；吃到 429 就整体退避，并且**熔断反查**
-（:data:`QUOTE_VERIFY_COOLDOWN_SECONDS` 内不再做 `／tokens/{addr}/pools`，退化成按本地
-库判定）。抓取失败**不许伪装成空榜** —— 失败只记 :attr:`QuoteTokenMonitor.last_error`，
-本轮该链不判定、不设基线，下一轮重来。
+GeckoTerminal 免费档大约 30 次/分钟，实测连着打四个链就会吃 429（`error_code: 429`），
+而且**是按链算的**（bsc/robinhood 连打十次都 200，elysium 三十六秒里第二次就 429）。
+所以：请求之间用 :class:`_Throttle` 强制间隔；吃 429 的链自己退避
+:data:`QUOTE_BACKOFF_SECONDS`，不连坐其他链；每轮轮转起点，保证每条链机会均等。
+抓取失败**不许伪装成空榜** —— 失败只记 :attr:`QuoteTokenMonitor.last_error`，
+本轮该链不判定，下一轮重来。
+
+GMGN 那条线同理：429 时整体退避 :data:`GMGN_BACKOFF_SECONDS`，期间返回 ``unavailable``，
+判定侧一律 ``pending``（不弹也不落库），恢复后自动继续。
 """
 
 from __future__ import annotations
@@ -84,21 +87,16 @@ GT_NETWORKS: dict[str, str] = {
 
 #: 盯这几条链（用户 2026-11-30 点名 BSC/SOL/ROBINHOOD/ELYSIUM）。
 #:
-#: **2026-12-01 把 Solana 摘掉了。** 原因不是没实现，而是这条链上「出现在计价侧」
-#: 根本没有信号量：pump.fun 允许任意两个币开池，`Orange` 14:17 上线，14:29 就已经有
-#: `OI/Orange`、`Paws/Orange` 等 8 个 `X/Orange` 池，于是它被判成「新报价代币」弹了出来 ——
-#: 而用户 GMGN 上这张卡片的报价明明写着 **SOL**。GT 的 `relationships.quote_token` 与
-#: GMGN 卡面那个「报价币」不是一回事：GT 认「池子里谁是计价侧」，GMGN 认「这个币的主对」。
-#: BSC 上两者恰好一致（`马嘉祺/MINIMAXB`、`WCI6900/T21B`，用户两张截图都对得上），
-#: Solana 上差得远。
-#:
-#: 想要 SOL 回来：`QUOTE_TOKEN_CHAINS=bsc,solana,robinhood,elysium`，但得先接 GMGN 的
-#: pair 字段来对齐口径（GT 单源做不到）。
+#: 2026-12-01 一度把 Solana 摘掉（GT 的「计价侧」在 pump.fun 上全是噪声），当晚按用户
+#: 要求加回来 —— 但**必须先过 GMGN 的 pair 闸**（:data:`GMGN_TOKEN_INFO`）：GT 说某池
+#: 的计价侧是 A 不算数，要 GMGN 说「这个标的币的交易对就是 A」才算。
 QUOTE_TOKEN_CHAINS: tuple[str, ...] = tuple(
     part.strip().lower()
-    for part in str(os.getenv("QUOTE_TOKEN_CHAINS", "bsc,robinhood,elysium") or "").split(",")
+    for part in str(
+        os.getenv("QUOTE_TOKEN_CHAINS", "bsc,solana,robinhood,elysium") or ""
+    ).split(",")
     if part.strip()
-) or ("bsc", "robinhood", "elysium")
+) or ("bsc", "solana", "robinhood", "elysium")
 
 CHAIN_LABELS: dict[str, str] = {
     "bsc": "BSC",
@@ -116,6 +114,36 @@ GT_HEADERS = {
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
 }
+
+#: GMGN 的 token/info：用户 2026-12-01 明确要求「用 GMGN 的 pair」。
+#:
+#: 为什么必须多这一道：GT 的 `relationships.quote_token` 只说明「这个池子里谁在计价侧」，
+#: 而 pump.fun / fourmeme 允许任意两个币开池，所以 GT 上「出现在计价侧」几乎没有信号量
+#: （`Orange` 上线 12 分钟就有 8 个 `X/Orange` 池）。GMGN 的
+#: ``data.pool.quote_address`` / ``quote_symbol`` 才是卡面那个 badge 的口径。
+#:
+#: 实测（2026-12-01）：
+#: * `马嘉祺` → ``quote_symbol=MINIMAXB``（与用户截图一致）；
+#: * `MINIMAXB` 自己 → ``quote_symbol=USDT``；
+#: * `Orange` 自己 → ``quote_symbol=SOL``，但 `CLIPPY` → ``quote_symbol=Orange``
+#:   （也就是说 CLIPPY 这张卡上的 badge 就是 Orange）。
+GMGN_TOKEN_INFO = "https://openapi.gmgn.ai/v1/token/info"
+#: GMGN 的公开只读 key（项目里 `gmgn_agentic` 一直用的同一个），env 可覆盖。
+GMGN_API_KEY = str(os.getenv("GMGN_API_KEY", "gmgn_basesolbscethmonadtron") or "")
+GMGN_CHAINS: dict[str, str] = {
+    "bsc": "bsc",
+    "solana": "sol",
+    "robinhood": "robinhood",
+    "elysium": "elysium",
+}
+#: 「标的币的主对报价是谁」的缓存（秒）。同一个标的币会连着出现在好几轮里。
+GMGN_PAIR_CACHE_SECONDS = max(60.0, float(
+    os.getenv("GMGN_PAIR_CACHE_SECONDS", "600") or 600
+))
+#: GMGN 吃到 429 之后整体退避（秒）。
+GMGN_BACKOFF_SECONDS = max(10.0, float(
+    os.getenv("GMGN_BACKOFF_SECONDS", "90") or 90
+))
 
 #: 原生币在 GeckoTerminal 里用全零地址或全 e 地址表示（Robinhood 两种都出现过）。
 NATIVE_PSEUDO = "0x0000000000000000000000000000000000000000"
@@ -208,6 +236,14 @@ QUOTE_POOL_MAX_AGE_SECONDS = max(600.0, float(
     os.getenv("QUOTE_POOL_MAX_AGE_SECONDS", str(6 * 3600)) or 6 * 3600
 ))
 
+#: 报价币**自己**最多能有多老（秒）。用 GMGN 的 ``creation_timestamp`` 判：
+#: 一个半个月前就在当计价单位的币（`ANTB` 那种）不该再被当成「新报价代币」报一次。
+#: 默认 30 天 —— 比「池子 24 小时窗口」宽松得多，因为用户真正在意的是「这个计价单位
+#: 是不是刚崭露头角」，而不是「它是不是今天才发币」。
+QUOTE_TOKEN_MAX_AGE_SECONDS = max(3600.0, float(
+    os.getenv("QUOTE_TOKEN_MAX_AGE_SECONDS", str(30 * 86400)) or 30 * 86400
+))
+
 #: 每小时最多弹几条（安全阀）。超出的只入库。
 QUOTE_MAX_PER_HOUR = max(1, int(os.getenv("QUOTE_MAX_PER_HOUR", "12") or 12))
 
@@ -222,16 +258,6 @@ QUOTE_REQUEST_INTERVAL_SECONDS = max(0.5, float(
 #: 实测限流是按链算的，elysium 的配额明显比 bsc 紧，别让它把 bsc 一起拖慢。
 QUOTE_BACKOFF_SECONDS = max(10.0, float(
     os.getenv("QUOTE_BACKOFF_SECONDS", "120") or 120
-))
-
-#: 反查 `/tokens/{addr}/pools` 的每轮预算（次）。这是**额外**请求，最容易吃 429。
-QUOTE_VERIFY_BUDGET_PER_CYCLE = max(0, int(
-    os.getenv("QUOTE_VERIFY_BUDGET_PER_CYCLE", "3") or 3
-))
-
-#: 吃到 429 之后，这么久以内熔断反查（秒）。
-QUOTE_VERIFY_COOLDOWN_SECONDS = max(0.0, float(
-    os.getenv("QUOTE_VERIFY_COOLDOWN_SECONDS", "600") or 600
 ))
 
 #: 本地库保留多久的配对池记录（秒）。只是清理，不影响判定。
@@ -688,14 +714,14 @@ class QuoteTokenMonitor:
         *,
         chains: Iterable[str] | None = None,
         fetcher: Callable[[str], list[dict[str, Any]]] | None = None,
-        pool_lookup: Callable[[str, str], int | None] | None = None,
+        pair_lookup: Callable[[str, str], tuple[str, str, str, int]] | None = None,
         session: Any = None,
     ) -> None:
         self.store = QuoteTokenStore(path)
         self.chains: tuple[str, ...] = tuple(chains or QUOTE_TOKEN_CHAINS)
-        # ``fetcher`` / ``pool_lookup`` 只给测试注入；生产走真实 GT 请求。
+        # ``fetcher`` / ``pair_lookup`` 只给测试注入；生产走真实请求。
         self.fetcher = fetcher
-        self.pool_lookup = pool_lookup
+        self.pair_resolver = pair_lookup or self._gmgn_token
         self.session = session
         self.alert_callback: Callable[[dict[str, Any]], Any] | None = None
         self.poll_seconds = QUOTE_TOKEN_POLL_SECONDS
@@ -722,12 +748,15 @@ class QuoteTokenMonitor:
             chain for chain in self.chains
             if self.store.setting(f"firstcycle:{chain}", "0") != "1"
         }
-        self._verify_budget = 0
-        self._verify_breaker_until = 0.0
         self._last_prune_at = 0.0
         #: 轮转起点。链的顺序每轮转一格 —— 万一某条链总在「配额用完的位置」，
         #: 固定顺序会让它永远吃不到；轮转保证每条链机会均等。
         self._rotation = 0
+        #: GMGN pair 判定：「标的币 → 它的主对报价是谁」的短期缓存。
+        self._pair_cache: dict[tuple[str, str], tuple[float, tuple[str, str, str, int]]] = {}
+        self._gmgn_backoff_until = 0.0
+        #: GMGN 明确不认的链（返回 400/404/501）。这些链退回 GT 单源，别每轮白问。
+        self._gmgn_unsupported: set[str] = set()
 
     # -- 回调 / 开关 ---------------------------------------------------
     def set_alert_callback(self, callback: Callable[[dict[str, Any]], Any] | None) -> None:
@@ -753,6 +782,77 @@ class QuoteTokenMonitor:
             # 项目铁律：外网抓取一律 trust_env=True（系统代理在 Clash 上才通）。
             self.session.trust_env = True
         return self.session
+
+    # -- GMGN 「这个标的币的交易对是谁」 ----------------------------------
+    def _gmgn_token(self, chain: str, address: str) -> tuple[str, str, str, int]:
+        """问 GMGN 一个代币：主对报价是谁、币本身什么时候建的。
+
+        返回 ``(状态, 报价地址, 报价符号, 建币时间ms)``，状态四选一：
+
+        * ``ok`` —— GMGN 有数据（报价地址为空表示「知道这个币，但还没有池子」）；
+        * ``unavailable`` —— 429 / 网络失败 / key 没配：**不判定**，下一轮再来
+          （绝不把「查不到」当成「不是」或「是」）；
+        * ``unsupported`` —— 这条链 GMGN 没有（如 elysium 可能）；跳过 GMGN 闸，
+          退回 GT 单源判定，避免整条链彻底哑掉。
+        """
+        chain_key = _text(chain, 20).strip().lower()
+        token_key = _text(address, 120)
+        gmgn_chain = GMGN_CHAINS.get(chain_key, "")
+        if not token_key or not gmgn_chain or not GMGN_API_KEY:
+            return ("unsupported", "", "", 0)
+        if chain_key in self._gmgn_unsupported:
+            return ("unsupported", "", "", 0)
+        cache_key = (chain_key, token_key)
+        cached = self._pair_cache.get(cache_key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1]
+        if time.monotonic() < self._gmgn_backoff_until:
+            return ("unavailable", "", "", 0)
+        try:
+            response = self._client().get(
+                GMGN_TOKEN_INFO,
+                params={"chain": gmgn_chain, "address": token_key},
+                headers={
+                    "X-APIKEY": GMGN_API_KEY,
+                    "Accept": "application/json",
+                    "User-Agent": GT_HEADERS["User-Agent"],
+                },
+                timeout=20,
+            )
+        except Exception:
+            self._gmgn_backoff_until = time.monotonic() + 60
+            return ("unavailable", "", "", 0)
+        if response.status_code == 429:
+            self._gmgn_backoff_until = time.monotonic() + GMGN_BACKOFF_SECONDS
+            return ("unavailable", "", "", 0)
+        if response.status_code in (400, 404, 501):
+            # 这条链/这个接口 GMGN 不认 —— 整条链以后别再问，退回 GT 单源。
+            self._gmgn_unsupported.add(chain_key)
+            return ("unsupported", "", "", 0)
+        if response.status_code != 200:
+            self._gmgn_backoff_until = time.monotonic() + 60
+            return ("unavailable", "", "", 0)
+        try:
+            payload = response.json()
+        except ValueError:
+            return ("unavailable", "", "", 0)
+        data = payload.get("data") if isinstance(payload, Mapping) else None
+        if not isinstance(data, Mapping) or not data:
+            # 明确回「没这个币」（GMGN 还没索引到刚发的币）。缓存短一点，等它入库。
+            result = ("ok", "", "", 0)
+            self._pair_cache[cache_key] = (time.monotonic() + 60, result)
+            return result
+        pool = data.get("pool") if isinstance(data.get("pool"), Mapping) else {}
+        created_raw = _safe_float(data.get("creation_timestamp")) or 0.0
+        created_ms = int(created_raw * 1000) if 0 < created_raw < 10_000_000_000 else int(created_raw)
+        result = (
+            "ok",
+            _text(pool.get("quote_address"), 120),
+            _text(pool.get("quote_symbol"), 40).upper(),
+            created_ms,
+        )
+        self._pair_cache[cache_key] = (time.monotonic() + GMGN_PAIR_CACHE_SECONDS, result)
+        return result
 
     def _get(self, url: str, *, params: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
         self.throttle.wait()
@@ -794,80 +894,38 @@ class QuoteTokenMonitor:
                 break
         return rows
 
-    def _lookup_earliest_quote_pool_ms(self, chain: str, address: str) -> int | None:
-        """反查该代币历史上**作为计价侧**的最早建池时间（毫秒）。
-
-        返回 ``None`` 表示「查不到 / 现在不该查」（预算用完、熔断中、请求失败）。
-        调用方必须把 ``None`` 当成「未核实」，绝不能当成「很新」。
-        """
-        if self._verify_budget <= 0:
-            return None
-        if time.monotonic() < self._verify_breaker_until:
-            return None
-        if self.pool_lookup is not None:
-            self._verify_budget -= 1
-            try:
-                return self.pool_lookup(chain, address)
-            except Exception:
-                return None
-        network = GT_NETWORKS.get(chain, chain)
-        self._verify_budget -= 1
-        try:
-            payload = self._get(
-                f"{GT_API}/networks/{network}/tokens/{address}/pools",
-                params={"page": 1},
-            )
-        except _RateLimited:
-            # 反查自己吃到 429 → 熔断一段时间，别把配额全烧在这上面。
-            self._verify_breaker_until = time.monotonic() + QUOTE_VERIFY_COOLDOWN_SECONDS
-            return None
-        except Exception:
-            return None
-        earliest = 0
-        data_rows = payload.get("data") if isinstance(payload, Mapping) else []
-        for item in data_rows if isinstance(data_rows, list) else []:
-            if not isinstance(item, Mapping):
-                continue
-            relationships = item.get("relationships") if isinstance(item.get("relationships"), Mapping) else {}
-            relation = relationships.get("quote_token") if isinstance(relationships.get("quote_token"), Mapping) else {}
-            data = relation.get("data") if isinstance(relation.get("data"), Mapping) else {}
-            side_address = _token_address_from_id(data.get("id"), chain)
-            if not side_address or side_address != address:
-                continue
-            attributes = item.get("attributes") if isinstance(item.get("attributes"), Mapping) else {}
-            created = _timestamp_ms(attributes.get("pool_created_at"))
-            if created and (not earliest or created < earliest):
-                earliest = created
-        return earliest or None
-
     # -- 判定 ----------------------------------------------------------
     def _classify_new_quote(
         self, chain: str, row: Mapping[str, Any], now_ms: int
     ) -> tuple[str, bool]:
-        """新报价代币的三层闸，返回 ``(status, verified)``。
+        """新报价代币的判定，返回 ``(status, verified)``。
 
-        status ∈ ``new`` / ``legacy`` / ``pending``。``pending`` 是**故意不弹**的：
-        反查没做成（429 熔断 / 接口失败 / 本轮预算用完）时，我们并不知道它是新是老，
-        宁可先记着、等下一个池子再核实，也不能把「不知道」当成「新」报给用户
-        （2026-12-01 用户对着一张 ANTHROPIC 的卡片问「之前就有了啊」—— 就是这类误差
-        最刺眼的样子）。
+        status ∈ ``new`` / ``legacy`` / ``pending``，三个闸：
+
+        1. 观察到的这个池子本身不能太老（:data:`QUOTE_TOKEN_NEW_WINDOW_SECONDS`）——
+           重启补数据时别把历史池子当新事件；
+        2. **报价币自己不能是个老币**（GMGN 的 ``creation_timestamp``，
+           :data:`QUOTE_TOKEN_MAX_AGE_SECONDS`）—— ``ANTB`` 那种半个月前就在当计价
+           单位的，不该再报一次；
+        3. 问不到 GMGN 就 ``pending``：**故意不弹**。宁可等下一个池子再核实，也不能把
+           「不知道」当成「新」报给用户（2026-12-01 用户对着一张 ANTHROPIC 的卡片问
+           「之前就有了啊」—— 就是这类误差最刺眼的样子）。
 
         **没有「首轮基线」这回事**（2026-12-01 删掉）。原来第一轮只入库不弹，结果
         当天 13:59 第一次被当成计价侧的 `MINIMAXB` 被整批吞了 —— 而 `new_pools` 本来
-        只回最近 20 个池子，历史根本进不来，那个「防炸屏」是凭想象加的闸。现在统一
-        走这三层，靠每小时 12 条的上限兜底。
+        只回最近 20 个池子，历史根本进不来，那个「防炸屏」是凭想象加的闸。
         """
         window_ms = int(QUOTE_TOKEN_NEW_WINDOW_SECONDS * 1000)
         created = int(row.get("createdAt") or 0)
         if created and now_ms - created > window_ms:
-            # 池子自己都老过窗口了 —— 这不是「刚出现的报价代币」，是补数据。
             return ("legacy", True)
         address = _text((row.get("quote") or {}).get("address"), 120)
-        earliest = self._lookup_earliest_quote_pool_ms(chain, address)
-        if earliest is None:
+        status, _quote_addr, _quote_symbol, token_created_ms = self.pair_resolver(chain, address)
+        if status == "unavailable":
             return ("pending", False)
-        if now_ms - earliest > window_ms:
-            return ("legacy", True)
+        if status == "ok" and token_created_ms > 0:
+            if now_ms - token_created_ms > int(QUOTE_TOKEN_MAX_AGE_SECONDS * 1000):
+                return ("legacy", True)
         return ("new", True)
 
     @staticmethod
@@ -907,6 +965,23 @@ class QuoteTokenMonitor:
             return None
         # ① 主流计价资产：天天都在配，报出来就是刷屏。只入库，连弹窗判定都不走。
         if mainstream_quote_label(chain, quote_address):
+            self.store.insert_pool(row)
+            return None
+
+        # ② GMGN 口径（用户 2026-12-01：「用 GMGN 的 pair」）：
+        #    GT 说「这个池子的计价侧是 X」不算数 —— pump.fun / fourmeme 允许任意两个币
+        #    开池，``CLIPPY/Orange`` 这种池满街都是。必须 GMGN 说「这个**标的币**的交易对
+        #    就是 X」才算「X 被当成计价单位」。
+        base = row.get("base") if isinstance(row.get("base"), Mapping) else {}
+        pair_status, pair_quote, _pair_symbol, _created = self.pair_resolver(
+            chain, _text(base.get("address"), 120)
+        )
+        if pair_status == "unavailable":
+            # 查不到就**不判定也不落库**：下一轮这个池子还在 new_pools 里，到时候再问。
+            # 把「查不到」当成「不是」会漏真信号，当成「是」会误报 —— 都不行。
+            return None
+        if pair_status == "ok" and quote_identity(chain, pair_quote) != quote_address:
+            # GMGN 认的交易对不是它 → 只是一个有人随手开的池子，记下来但不判定。
             self.store.insert_pool(row)
             return None
 
@@ -1009,7 +1084,6 @@ class QuoteTokenMonitor:
     def _poll_locked(self, *, now: float | None = None) -> list[dict[str, Any]]:
         now_ms = int((now if now is not None else time.time()) * 1000)
         self.last_poll_at = now_ms // 1000
-        self._verify_budget = QUOTE_VERIFY_BUDGET_PER_CYCLE
         contexts: list[dict[str, Any]] = []
         errors: list[str] = []
         popped_this_hour = self.store.popped_since(now_ms - 3_600_000)
@@ -1125,7 +1199,9 @@ class QuoteTokenMonitor:
                 if until > time.monotonic()
             },
             "firstCycleDone": first_cycle,
-            "verifyBreakerSeconds": max(0, int(self._verify_breaker_until - time.monotonic())),
+            "gmgnUnsupportedChains": sorted(self._gmgn_unsupported),
+            "gmgnBackoffSeconds": max(0, int(self._gmgn_backoff_until - time.monotonic())),
+            "gmgnPairCacheEntries": len(self._pair_cache),
             "quotes": self.store.list_quotes(limit=40),
             "recentPools": self.store.recent_pools(limit=40),
         }
