@@ -30,7 +30,9 @@
   const API = BRIDGE + '/api/gigax';
   // 版本号写死一份：诊断面板会显示它，用来确认「你装的到底是不是这一版」
   //（反复修同一个问题、结果用户还在跑旧脚本，已经踩过一次）。
-  const SCRIPT_VERSION = '1.10.2';
+  // **1.10.3~1.10.5 只改了 README 忘了改这里**，那三版的徽标全都显示 v1.10.2 ——
+  // 用户说「我装的是最新的」时根本没法核对。改 README 版本时必须同步这一行。
+  const SCRIPT_VERSION = '1.10.6';
 
   const POLL_MS = 1500;            // 轮询保底（快路径是 DOM 观察 + hover 预热；放宽以减轻主线程压力）
   const CACHE_TTL = 30 * 60 * 1000;// 同一 CA 叙事缓存 30 分钟（和服务端一致）
@@ -51,6 +53,10 @@
     'AI 总结',
     'AI 叙事',
   ];
+  // 上面 8 条全是从 GMGN 那句页脚推出来的（「免责声明：人工智能生成内容，投资前请自行研究。」）。
+  // 但「AI 分析 / AI 总结 / AI 叙事」这种短词在页面上到处都有（GMGN 自己的 AI 按钮、
+  // 推特监控里某条推文），只能当**候选**用；真正拍板要用下面这组页脚词。
+  const DISCLAIMER_ANCHORS = ['免责声明', '人工智能生成内容', '投资需自行研究', '投资前请自行研究'];
   const CONTAINER_HINTS = ['tooltip', 'popover', 'popper', 'tippy', 'floating', 'ai-narrative', 'ai-analysis', 'bubble', 'card-pop'];
 
   let enabled = GM_getValue('enabled', true);
@@ -1458,12 +1464,40 @@
     } catch (e) { return false; }
   }
 
+  // ===== 「这是不是叙事气泡」的三道闸（2026-12-02 用户实测后加）=====
+  // 事故：GMGN 自己的「推特监控 / TG监控」是**右侧 fixed 浮层**，里面塞着一条条推文。
+  // 某条推文（或面板里某个 AI 按钮）带 'AI 分析' 之类的词 → 深扫认出「这是个浮层」→
+  // 认成叙事气泡 → `findTextNode` 挑中第一张推文的正文 → `innerHTML = ''` 整块清掉，
+  // 换成 `【GIGA X 叙事 · 扫链猫】…`（用户截图：推文正文消失，浮层左边缘还溢出到 K 线上）。
+  // 所以「浮层」不等于「气泡」，还要同时满足：
+  //   ① 只读：气泡里没有表单控件 / 选项卡 / 开关（信息流面板一定有）
+  //   ② 不大：气泡整块文字就正文一段 + 页脚一句，几百字；信息流几千字
+  //   ③ 有页脚免责声明：这是它唯一的身份特征，比 class 名可靠
+  // ①+② 是「形状」，③ 是「身份」。**自愈只认形状**（见 findFloatingRoots 末尾）：
+  // 形状一旦不对就肯定认错了，把原文还回去；只有这样不会和 legit 浮层来回抽搐。
+  const NARR_ROOT_MAX_TEXT = 1000;
+  function isBlurbShaped(el) {
+    if (!el) return false;
+    try {
+      if (el.querySelector('input,textarea,select,[contenteditable="true"],[role="switch"],[role="tab"],[role="tablist"]')) return false;
+      const txt = el.innerText || el.textContent || '';
+      return !!txt && txt.length > 0 && txt.length <= NARR_ROOT_MAX_TEXT;
+    } catch (e) { return false; }
+  }
+  function isNarrativeRoot(el) {
+    if (!isBlurbShaped(el)) return false;
+    try {
+      const txt = el.innerText || el.textContent || '';
+      return DISCLAIMER_ANCHORS.some(a => txt.includes(a));
+    } catch (e) { return false; }
+  }
+
   function findFloatingRoots() {
     const roots = new Set();
     // 初筛：必须是「浮层」，再要求带 AI 叙事特征。两个条件都满足才认。
     for (const hint of CONTAINER_HINTS) {
       document.querySelectorAll(`[class*="${hint}" i]`).forEach(el => {
-        if (isVisible(el) && looksLikeAIFloat(el)) roots.add(el);
+        if (isVisible(el) && looksLikeAIFloat(el) && isNarrativeRoot(el)) roots.add(el);
       });
     }
     // 深扫兜底：只认「确实是浮层」的节点，绝不动页面主体的普通文本。
@@ -1479,6 +1513,9 @@
         // 尺寸上限：页面级容器（整个 main / app shell）也可能是 fixed，
         // 认它当浮层就会把正文一起改写 —— 这条闸必须留着。
         if (!isPopupSized(fr)) return;
+        // 认到 `AI 分析` 这种短词只能算候选：爬到的根必须真的是叙事气泡（有页脚免责声明）。
+        // 这条不加，「推特监控面板里的推文正文」就会被整块改写。
+        if (!isNarrativeRoot(fr)) return;
         roots.add(fr);
       });
     }
@@ -1487,7 +1524,19 @@
     }
     // 自己的面板（fixed）绝不能被当成叙事浮层 —— 认错的后果是它会把面板正文改写成「加载中」
     const out = [...roots].filter(el => el && el.isConnected && isFloatingLayer(el)
-      && !(el.closest && el.closest('#gigax-kw-panel')));
+      && !(el.closest && el.closest('#gigax-kw-panel')) && isNarrativeRoot(el));
+    // 自愈：以前被当成气泡改写过的容器（上一版把推特监控面板当浮层就是这么坏的），
+    // 只要**形状**已经不像气泡了，就把原文还回去 —— 否则那块 GIGA X 正文会一直挂在别人面板里。
+    const keep = new Set(out);
+    try {
+      document.querySelectorAll('[data-gigax-done]').forEach(el => {
+        if (keep.has(el)) return;
+        if (el.closest && el.closest('#gigax-kw-panel')) return;
+        if (isBlurbShaped(el)) return;   // 形状还对：可能只是页脚被 React 重排了，等下一轮，别抽搐
+        resetRoot(el);
+        log('撤销误认的浮层：形状不像叙事气泡（有控件或文字过长）');
+      });
+    } catch (e) { /* ignore */ }
     knownRoots = out;
     return out;
   }
@@ -2623,6 +2672,8 @@
   }
 
   function maskNative(root) {
+    // 最后一道闸：形状/身份不对的容器，一个字都别碰（这条是 2026-12-02 推特监控被改写的事故兜底）
+    if (!isNarrativeRoot(root)) return false;
     const node = nodeOf(root);
     if (!node) return false;
     if ((node.innerText || '').includes('GIGA X')) return true;   // 已经是我们的内容
@@ -2719,6 +2770,8 @@
   });
 
   function renderNarrative(root, text, ca, chain, opts) {
+    // 同上：写入前再确认一次这是叙事气泡，否则宁可不显示（能被自愈还原，别留一坨别人的壳）
+    if (!isNarrativeRoot(root)) { warn('容器不像叙事气泡，拒绝写入'); return false; }
     const node = nodeOf(root);
     if (!node) { warn('找不到正文节点'); return false; }
     saveOrig(root, node);
