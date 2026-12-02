@@ -1470,16 +1470,18 @@
   // 认成叙事气泡 → `findTextNode` 挑中第一张推文的正文 → `innerHTML = ''` 整块清掉，
   // 换成 `【GIGA X 叙事 · 扫链猫】…`（用户截图：推文正文消失，浮层左边缘还溢出到 K 线上）。
   // 所以「浮层」不等于「气泡」，还要同时满足：
-  //   ① 只读：气泡里没有表单控件 / 选项卡 / 开关（信息流面板一定有）
+  //   ① 只读：气泡里没有表单控件 / 开关（信息流面板一定有）
   //   ② 不大：气泡整块文字就正文一段 + 页脚一句，几百字；信息流几千字
   //   ③ 有页脚免责声明：这是它唯一的身份特征，比 class 名可靠
   // ①+② 是「形状」，③ 是「身份」。**自愈只认形状**（见 findFloatingRoots 末尾）：
   // 形状一旦不对就肯定认错了，把原文还回去；只有这样不会和 legit 浮层来回抽搐。
+  // ① 里**故意不排除 `[role="tab"]`**：GMGN 的叙事气泡将来加个「叙事/数据」页签也说得通，
+  // 排掉它会把真气泡一起挡在门外（比误报更糟：整块叙事不显示）。开关不一样 —— 只读气泡里不会有。
   const NARR_ROOT_MAX_TEXT = 1000;
   function isBlurbShaped(el) {
     if (!el) return false;
     try {
-      if (el.querySelector('input,textarea,select,[contenteditable="true"],[role="switch"],[role="tab"],[role="tablist"]')) return false;
+      if (el.querySelector('input,textarea,select,[contenteditable="true"],[role="switch"]')) return false;
       const txt = el.innerText || el.textContent || '';
       return !!txt && txt.length > 0 && txt.length <= NARR_ROOT_MAX_TEXT;
     } catch (e) { return false; }

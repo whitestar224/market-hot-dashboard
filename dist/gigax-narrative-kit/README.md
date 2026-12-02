@@ -393,8 +393,9 @@ Privy 的 refresh token 默认 30 天到期。`/api/gigax/health` 里 `refreshTo
     「这是个浮层」，没证明「这是叙事气泡」。面板里某条推文/按钮带 `AI 分析` 就满足了，
     于是整个面板被当成气泡 → `findTextNode()` 挑中第一张推文的正文 → `innerHTML=''`。
   - 修法（三道闸 `isBlurbShaped()` + `isNarrativeRoot()`）：**只读**（不含
-    input/textarea/`[role=switch]`/`[role=tab]`）、**不大**（整块 ≤ 1000 字）、
-    **有页脚免责声明**（`免责声明 / 人工智能生成内容 / 投资需自行研究`）。
+    input/textarea/`[role=switch]`；`[role=tab]` 故意放行，怕气泡以后加页签被误伤）、
+    **不大**（整块 ≤ 1000 字）、**有页脚免责声明**
+    （`免责声明 / 人工智能生成内容 / 投资需自行研究`）。
     `maskNative()` / `renderNarrative()` 写入前各再确认一次。
   - `findFloatingRoots()` 末尾加**自愈**：以前被误认改写的容器，只要形状已经不像气泡，
     就把原文还回去（`resetRoot`），不用等刷新。
