@@ -326,6 +326,8 @@ from app.core.state import (
     BINANCE_AI_NARRATIVE_POOL,
     # 大幅异动监控（3 日跌 50% / 2 日涨 100%）：单例在 state.py，server 不许再造一个。
     BIG_MOVE_MONITOR,
+    # BTC 上穿日线 90 均线（流动性回归）：同样只有 state.py 那一个实例。
+    BTC_MA_MONITOR,
     BINANCE_FUTURES_STATUS_CACHE,
     BINANCE_FUTURES_STATUS_LOCK,
     BINANCE_FUTURES_STATUS_TTL_SECONDS,
@@ -28993,6 +28995,64 @@ def send_big_move_desktop_alert(hit: dict[str, Any]) -> dict[str, Any]:
             + ("警惕剧烈反弹" if dropping else "注意反弹见顶")
         ),
         "originalText": json.dumps(hit, ensure_ascii=False)[:1800],
+    }
+    return launch_desktop_alert(payload)
+
+
+def send_btc_ma_desktop_alert(event: dict[str, Any]) -> dict[str, Any]:
+    """BTC 上穿日线 90 均线 → **红色**「流动性回归」预警（用户 2026-12-06 提）。
+
+    为什么是红的：BTC 站回日线 90 均线是「风险偏好回来、增量资金开始进场」的宏观信号，
+    比单个币涨 20% 重要得多 —— 它值得压过其它卡片（``queuePriority`` 88，仅低于三方共振 90）。
+
+    **只在「真跨越」时到这里**：状态机（0.1% 死区 + 首轮基线 + 同一波只报一次）全在
+    ``BTC_MA_MONITOR`` 里，这里只管文案与皮肤。
+    """
+    if not BTC_MA_MONITOR.alerts_enabled():
+        return {"ok": True, "skipped": True, "reason": "btc ma popups disabled"}
+    price = safe_float(event.get("price"))
+    ma = safe_float(event.get("ma"))
+    days = int(safe_float(event.get("days")) or 90)
+    if price <= 0 or ma <= 0:
+        return {"ok": True, "skipped": True, "reason": "missing price/ma"}
+    ratio = safe_float(event.get("ratio")) or (price / ma)
+    distance = (ratio - 1.0) * 100.0
+    if distance < -1e-9:
+        # 边界二次把关：只有站到均线上方才算「上穿」。监控层已经判过，这里防越界调用。
+        return {"ok": True, "skipped": True, "reason": "still below ma"}
+    source = clean_feed_text(event.get("source"), 40)
+    body_bits = [
+        f"现价 {mm_price_text(price)}",
+        f"MA{days} {mm_price_text(ma)}",
+        f"站上均线 {distance:+.2f}%",
+        # 口径必须写清：均线只用**已收盘**日线，所以这个数是「日均线」，
+        # 不是随价格每秒钟晃动的动态均线。用户对不上 TradingView 时看这一句。
+        f"{days} 日收盘价均线（不含当日）",
+    ]
+    if source:
+        body_bits.append(source)
+    payload = {
+        "key": f"btc-ma:cross:{int(safe_float(event.get('at')) or time.time() * 1000)}",
+        "kind": "BTC 均线",
+        "source": "BTC 流动性监控",
+        "sourceLabel": "BTC",
+        "sourceType": "btc-ma",
+        "sourceId": "btc-ma",
+        "board": "btc-ma",
+        "symbol": "BTC",
+        "title": f"BTC 上穿日线 {days} 均线：流动性回归",
+        "body": " · ".join(bit for bit in body_bits if bit),
+        "url": price_move_trade_url("BTC"),
+        "priceValue": price,
+        "time": int(safe_float(event.get("at"))) or int(time.time() * 1000),
+        # 卡片头：kind + priority 拼成「BTC 均线 · 流动性回归」。限定语 ≤18 字。
+        "priority": "流动性回归",
+        # 压过价格异动（82）/大幅异动（86），让三方共振（90）先走。
+        "queuePriority": 88,
+        # 红色皮肤：这是这轮行情里最该抬头看一眼的那条。
+        "alertTone": "red",
+        "speech": f"BTC 上穿日线 {days} 均线，流动性回归",
+        "originalText": json.dumps(event, ensure_ascii=False)[:1800],
     }
     return launch_desktop_alert(payload)
 
@@ -58495,6 +58555,17 @@ class Handler(SimpleHTTPRequestHandler):
                 ).start()
             self.send_json(price_move_payload())
             return
+        if parsed.path == "/api/btc-ma":
+            # BTC 上穿日线 90 均线（流动性回归）。只为自查：一个请求，很轻；
+            # 「立刻判一次」同样丢后台线程，先把当前状态返回。
+            if force_refresh and self.request_is_local_or_admin():
+                threading.Thread(
+                    target=BTC_MA_MONITOR.run_cycle,
+                    daemon=True,
+                    name="btc-ma-manual-cycle",
+                ).start()
+            self.send_json(BTC_MA_MONITOR.status())
+            return
         if parsed.path == "/api/market-maker":
             # 手动「立即刷新」= 一轮几十个 Blockscout 请求（30 个地址 × 1 页），
             # 只丢后台线程，页面照常先拿到当前快照。
@@ -60775,6 +60846,12 @@ def main():
     BIG_MOVE_MONITOR.set_alert_callback(send_big_move_desktop_alert)
     if args.port == primary_monitor_port:
         BIG_MOVE_MONITOR.start()
+    # BTC 上穿日线 90 均线（2026-12-06，用户点名要的「流动性回归」红色预警）：
+    # 只有币安现货 BTCUSDT 一条日线，5 分钟一轮、一轮 1 个请求。
+    # 首轮只建基线（BTC 本来就在均线上方不算「刚上穿」），状态机落盘，重启不重弹。
+    BTC_MA_MONITOR.set_alert_callback(send_btc_ma_desktop_alert)
+    if args.port == primary_monitor_port:
+        BTC_MA_MONITOR.start()
     # 地址集群：候选来自热门榜 + 涨幅榜 + 价格异动，数据走 Arkham 网页端签名通路。
     # 只在主端口起 —— 多端口并存时不该几条线一起去抓外网。
     if args.port == primary_monitor_port:
@@ -60849,6 +60926,7 @@ def main():
     atexit.register(DEV_LAUNCH_MONITOR.close)
     atexit.register(MARKET_MAKER_MONITOR.close)
     atexit.register(PRICE_MOVE_MONITOR.close)
+    atexit.register(BTC_MA_MONITOR.close)
     atexit.register(ARKHAM_CLUSTER_MONITOR.close)
     atexit.register(shutdown_shared_executors)
     stop_file = os.environ.get("XINGYUN_SERVICE_STOP_FILE")
@@ -60873,6 +60951,7 @@ def main():
         DEV_LAUNCH_MONITOR.stop()
         MARKET_MAKER_MONITOR.stop()
         PRICE_MOVE_MONITOR.stop()
+        BTC_MA_MONITOR.stop()
         ARKHAM_CLUSTER_MONITOR.stop()
         shutdown_shared_executors()
         stop_qq_onebot_bridge()

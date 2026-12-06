@@ -39,6 +39,7 @@ from app.alerts.event_flow import EventFlowStore
 from app.monitors.arkham_cluster_monitor import ArkhamClusterMonitor, ArkhamClusterStore
 from app.monitors.market_maker_monitor import MarketMakerMonitor, MarketMakerStore
 from app.monitors.big_move_monitor import BigMoveMonitor, BigMoveStore
+from app.monitors.btc_ma_monitor import BtcMaMonitor, BtcMaStore
 from app.monitors.price_move_monitor import PriceMoveMonitor, PriceMoveStore
 from app.monitors.sandwich_detector import SandwichDetector, SandwichStore
 from app.monitors.smart_money_monitor import SmartMoneyMonitor
@@ -2244,6 +2245,13 @@ PRICE_MOVE_MONITOR = PriceMoveMonitor(
 # 独立库 + 独立线程；一轮 200 来个请求，15 分钟一次，线程同样只在主端口起。
 BIG_MOVE_MONITOR = BigMoveMonitor(
     BigMoveStore(PERSIST_CACHE_DIR / "big_move_monitor.sqlite")
+)
+
+# BTC 上穿日线 90 均线（2026-12-06）：**流动性回归**的红色预警。只有一条曲线，
+# 一轮 1 个请求（币安现货日线 → OKX 兜底），5 分钟一轮。独立库 + 独立线程；
+# 首轮只建基线不弹，状态机带 0.1% 死区，真正跨越才报。
+BTC_MA_MONITOR = BtcMaMonitor(
+    BtcMaStore(PERSIST_CACHE_DIR / "btc_ma_monitor.sqlite")
 )
 
 
