@@ -81,10 +81,17 @@ class AicoinStaleFallbackTests(unittest.TestCase):
         self.assertIn("12 分钟前", fallback["subtitle"])
 
     def test_empty_cache_still_yields_nothing(self):
-        """没有行就还是让它报错 —— 回落不是用来掩盖「一次都没成功过」的。"""
+        """没有行就还是让它报错 —— 回落不是用来掩盖「一次都没成功过」的。
+
+        要连市场缓存一起隔离：本机 ``api_market-hot.json`` 里常年存着上一份真实榜单，
+        不隔离的话这个用例会随当天有没有成功抓到数据而时绿时红。
+        """
 
         self.write_cache(source_payload(int(time.time() * 1000), rows=[]))
-        self.assertEqual(server.cached_source_fallback("aicoin", self.path), {})
+        with unittest.mock.patch.object(
+            server, "api_cache_path", lambda key: Path(self.tmp.name) / "api_missing.json"
+        ):
+            self.assertEqual(server.cached_source_fallback("aicoin", self.path), {})
 
     def test_other_sources_are_not_touched_by_the_stale_marking(self):
         self.write_cache({
@@ -206,6 +213,133 @@ class AicoinDebugPortProbeCooldownTests(unittest.TestCase):
                 server.aicoin_client_hot_payload()
 
         self.assertEqual(len(probes), 1)
+
+class AicoinSourceNoteTests(unittest.TestCase):
+    """``sourceName`` 追加注解必须去重限长。
+
+    2026-12-11 现场：兜底每轮拼一次「· 实时返回为空」，payload 里同一句重复了 50 次。
+    """
+
+    def test_same_note_is_not_appended_twice(self):
+        source = {"sourceName": "AICoin encrypted getHotCoinHour"}
+        for _ in range(5):
+            server.append_source_note(source, "实时返回为空")
+        self.assertEqual(source["sourceName"].count("实时返回为空"), 1)
+
+    def test_notes_are_capped_and_keep_the_first_segment(self):
+        source = {"sourceName": "市场缓存"}
+        for index in range(10):
+            server.append_source_note(source, f"第{index}次失败")
+        parts = source["sourceName"].split(" · ")
+        self.assertEqual(parts[0], "市场缓存")
+        self.assertLessEqual(len(parts), 4)          # 首段 + keep 3 段
+        self.assertIn("第9次失败", source["sourceName"])
+        self.assertLessEqual(len(source["sourceName"]), 160)
+
+    def test_empty_note_is_a_noop(self):
+        source = {"sourceName": "本地缓存"}
+        server.append_source_note(source, "")
+        self.assertEqual(source["sourceName"], "本地缓存")
+
+    def test_legacy_repeats_are_cleaned_up(self):
+        """历史 payload 里已经堆了 50 次的旧字符串，路过这里也要被归一。"""
+
+        legacy = " · ".join(["AICoin encrypted getHotCoinHour", "市场缓存"] + ["实时返回为空"] * 50)
+        source = {"sourceName": legacy}
+        server.append_source_note(source, "实时返回为空")
+        self.assertEqual(source["sourceName"].count("实时返回为空"), 1)
+        self.assertLessEqual(len(source["sourceName"]), 160)
+        self.assertTrue(source["sourceName"].startswith("AICoin encrypted getHotCoinHour"))
+
+    def test_cache_provenance_notes_are_exclusive(self):
+        copied = server.cached_source_copy(
+            {"rows": [{"rank": 1}], "sourceName": "AICoin encrypted getHotCoinHour · 市场缓存"},
+            "本地缓存",
+        )
+        self.assertNotIn("市场缓存", copied["sourceName"])
+        self.assertIn("本地缓存", copied["sourceName"])
+
+
+class AicoinCorruptCacheRepairTests(unittest.TestCase):
+    """坏缓存（全 \\0）要能被市场缓存重建，否则重启即空卡。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.path = self.root / "market-hot_aicoin.json"
+        self.api_payload = self.root / "api_market-hot.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_zero_filled_cache_is_detected(self):
+        self.path.write_bytes(b"\x00" * 64)
+        self.assertTrue(server.source_cache_file_is_corrupt(self.path))
+        # 不存在 / 空文件是冷启动，不算坏。
+        self.assertFalse(server.source_cache_file_is_corrupt(self.root / "missing.json"))
+        self.path.write_bytes(b"")
+        self.assertFalse(server.source_cache_file_is_corrupt(self.path))
+
+    def test_corrupt_cache_is_rebuilt_from_the_market_payload(self):
+        self.path.write_bytes(b"\x00" * 2978)   # 2026-12-11 现场那个文件的形态
+        three_hours_ago = int(time.time() * 1000) - 3 * 3600 * 1000
+        self.api_payload.write_text(
+            json.dumps({"sources": [source_payload(three_hours_ago)]}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        with unittest.mock.patch.object(server, "api_cache_path", lambda key: self.api_payload):
+            fallback = server.cached_source_fallback("aicoin", self.path)
+
+        self.assertEqual(fallback["status"], "stale")
+        self.assertIn("小时前", fallback["subtitle"])
+        # 关键：坏文件被重建了，而且年龄没被刷新成「刚刚」。
+        self.assertFalse(server.source_cache_file_is_corrupt(self.path))
+        rebuilt = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(rebuilt["updatedAt"], three_hours_ago)
+        self.assertEqual(len(rebuilt["rows"]), 5)
+
+
+class AicoinLiveReasonTests(unittest.TestCase):
+    """实时失败原因要跟着缓存一起送到副标题，不能只剩「实时返回为空」。"""
+
+    def test_login_required_is_named(self):
+        hint = server.aicoin_rest_hint(
+            RuntimeError("AICoin encrypted API returned no hot rows (login required)")
+        )
+        self.assertIn("login required", hint)
+        self.assertIn("登录", hint)
+
+    def test_reason_lands_on_the_stale_subtitle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "market-hot_aicoin.json"
+            cache_path.write_text(
+                json.dumps(source_payload(int(time.time() * 1000) - 20 * 60 * 1000), ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            def fetcher():
+                return server.aicoin_unavailable(
+                    "官方接口要求重新登录（login required）。",
+                    reason="官方接口要求重新登录（login required）",
+                )
+
+            with unittest.mock.patch.object(server, "source_cache_path", lambda key, api_key: cache_path):
+                fallback = server.cached_or_fallback_source(
+                    "aicoin",
+                    fetcher,
+                    api_key="market-hot",
+                    fallback_group="aicoin",
+                    error_title="",
+                    error_subtitle="",
+                    error_empty_title="",
+                )
+
+            self.assertEqual(fallback["status"], "stale")
+            self.assertIn("实时源不可用", fallback["subtitle"])
+            self.assertIn("login required", fallback["subtitle"])
+            self.assertEqual(fallback["liveError"], "官方接口要求重新登录（login required）")
+
 
 if __name__ == "__main__":
     unittest.main()

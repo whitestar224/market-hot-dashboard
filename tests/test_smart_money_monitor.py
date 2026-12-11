@@ -1042,12 +1042,13 @@ class SmartMoneyMonitorTests(unittest.TestCase):
             # 阈值按各自成交画像定，不是统一值：Hyin 没有尘埃档、中位 $358 → 500U；
             # DV 只有 $7~14 碎单 + 两笔 $278 → 100U 刚好滤干净；7bn 中位 $149 → 300U；
             # 8kz 在 $100~240 之间 0.6 小时就 15 笔 → 300U 只留尾部的 724/1,058；
-            # decu 有 $2 试探 + $17~18 一坨 → 200U 卡在 $141/$207 之间。
+            # decu 有 $2 试探 + $17~18 一坨 → 200U 卡在 $141/$207 之间；
+            # 2026-12-11 11:38 用户拍板降到 100U（$183 那笔 mooncat 要能弹）。
             "7mGZh58meFf8xsES37bc2hdffEmh8aTDcB2i725Zivyg": ("Hyin", 500),
             "BCagckXeMChUKrHEd6fKFA1uiWDtcmCXMsqaheLiUPJd": ("DV", 100),
             "7BNaxx6KdUYrjACNQZ9He26NBFoFxujQMAfNLnArLGH5": ("7bn", 300),
             "8zkgFGVZrDLieViwqiXFCydSX6WL5hsxmUu55yBdsNsZ": ("8kz", 300),
-            "4vw54BmAogeRV3vPKWyFet5yf8DTLcREzdSzx4rw9Ud9": ("decu", 200),
+            "4vw54BmAogeRV3vPKWyFet5yf8DTLcREzdSzx4rw9Ud9": ("decu", 100),
             # zrool：47 笔买入里 36 笔是 $7 碎单，真实档 $54~95，最大 $172。
             # ≥80U 只剩 6 笔/5 标的，卡在碎单和真实仓之间。
             "99i9uVA7Q56bY22ajKKUfTZTgTeP5yCtVGsrG9J4pDYQ": ("zrool", 80),

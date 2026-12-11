@@ -4110,12 +4110,78 @@ def cached_source_copy(source: dict[str, Any], suffix: str) -> dict[str, Any]:
     if not source_has_rows(source):
         return {}
     copied = json.loads(json.dumps(source, ensure_ascii=False))
-    source_name = str(copied.get("sourceName") or "").strip()
+    # 来源链上的「本地缓存 / 市场缓存」是互斥的：老 payload 里已经带了「市场缓存」，
+    # 这次从文件读出来又会拼一个「本地缓存」，不改就会读成自相矛盾的两段。
+    source_name = " · ".join(
+        part.strip()
+        for part in str(copied.get("sourceName") or "").split(" · ")
+        if part.strip() and part.strip() not in {"本地缓存", "市场缓存"}
+    )
     copied["status"] = "ok"
     copied["sourceName"] = f"{source_name} · {suffix}" if source_name and suffix not in source_name else (source_name or suffix)
     copied["emptyTitle"] = ""
     copied["emptyMessage"] = ""
     return copied
+
+
+def source_cache_file_is_corrupt(path: Path) -> bool:
+    """缓存文件「写着却读不出来」= 坏了，不是冷启动。
+
+    2026-12-11 实测：``.runtime-cache/source-cache/market-hot_aicoin.json`` 有 2978
+    字节，但内容**全是 \\0**（大小落了盘、数据没落盘，异常关机/强杀后的典型形态）。
+    以前这种情况只是静默退回市场缓存，**没有人把坏文件修掉**：进程一重启，源缓存和
+    市场缓存都没了，AICoin 卡片就变纯空卡。
+    """
+    try:
+        if not path.exists() or path.stat().st_size <= 0:
+            return False
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    if not raw.strip(b"\x00"):  # 全 \0：写了一半就断电
+        return True
+    try:
+        json.loads(raw.decode("utf-8"))
+    except Exception:
+        return True
+    return False
+
+
+def append_source_note(
+    source: dict[str, Any],
+    note: str,
+    *,
+    field: str = "sourceName",
+    keep: int = 3,
+    max_length: int = 160,
+) -> dict[str, Any]:
+    """往 ``sourceName`` / ``subtitle`` 尾部追加一句注解，**去重 + 限段 + 限长**。
+
+    原来的写法是裸 f-string：``f"{fallback.get('sourceName')} · 实时返回为空"``。
+    每轮兜底都拼一次，2026-12-11 实测 payload 里同一句重复了 50 次，字符串自己
+    长到几 KB。这里保留第一段（「本地缓存 / 市场缓存」这种来源）加最后 ``keep`` 段，
+    重复的直接不追加。
+    """
+    text = str(source.get(field) or "").strip()
+    note = str(note or "").strip()
+    parts = [part.strip() for part in text.split(" · ") if part.strip()]
+    # 已经写进库里的历史字符串本身就是重复的（2026-12-11 那份 payload 里同一句 50 次），
+    # 光「不追加重复的」清不掉它，所以每次经过这里都顺手归一一次。
+    deduped = list(dict.fromkeys(parts))
+    # 「本地缓存 / 市场缓存」是互斥来源：新的一进来就把旧的那条去掉，
+    # 否则会读成「市场缓存 · … · 本地缓存」这种自相矛盾的来源链。
+    if note in {"本地缓存", "市场缓存"}:
+        deduped = [part for part in deduped if part not in {"本地缓存", "市场缓存"}]
+    if note and note not in deduped:
+        deduped.append(note)
+    if len(deduped) > keep + 1:
+        deduped = deduped[:1] + deduped[-keep:]
+    cleaned = (" · ".join(deduped))[:max_length]
+    if cleaned and cleaned != text:
+        source[field] = cleaned
+    elif not cleaned:
+        source[field] = note[:max_length]
+    return source
 
 
 def source_cache_updated_at_ms(source: dict[str, Any]) -> int:
@@ -4197,6 +4263,7 @@ def source_fallback_allowed(source_id: str, cache_path: Path) -> bool:
 
 
 def cached_source_fallback(source_id: str, source_cache_path: Path, *, api_key: str = "market-hot") -> dict[str, Any]:
+    corrupt = source_cache_file_is_corrupt(source_cache_path)
     raw_source = read_json_cache(source_cache_path)
     cached_source = cached_source_copy(raw_source, "本地缓存")
     if not cached_source:
@@ -4209,6 +4276,17 @@ def cached_source_fallback(source_id: str, source_cache_path: Path, *, api_key: 
                     break
     if cached_source and source_id == "aicoin":
         cached_source = mark_aicoin_stale_fallback(raw_source, cached_source)
+    if cached_source and corrupt:
+        # 坏文件用刚回落到的这份重建，否则进程一重启就「源缓存 + 市场缓存全空」。
+        # 写的是 raw_source（原始时间戳），updatedAt 不被刷新，年龄照样是旧的。
+        try:
+            write_json_cache(source_cache_path, raw_source)
+            print(f"[source-cache] repaired corrupt cache {source_cache_path.name} ({source_id})", flush=True)
+        except Exception as exc:
+            print(
+                f"[source-cache] repair failed for {source_cache_path.name}: {safe_error_text(str(exc))}",
+                flush=True,
+            )
     return cached_source
 
 
@@ -4237,7 +4315,7 @@ def cached_or_fallback_source(
                 fallback = cached_source_fallback(key, cache_path, api_key=api_key)
                 fallback_rows = fallback.get("rows") if isinstance(fallback.get("rows"), list) else []
                 if len(rows) < 10 and len(fallback_rows) > len(rows):
-                    fallback["sourceName"] = f"{fallback.get('sourceName') or key} · 实时不足 {len(rows)} 条，保留完整缓存"
+                    append_source_note(fallback, f"实时不足 {len(rows)} 条，保留完整缓存")
                     return fallback
             try:
                 write_json_cache(cache_path, source)
@@ -4250,13 +4328,19 @@ def cached_or_fallback_source(
             return source
         fallback = cached_source_fallback(key, cache_path, api_key=api_key) if source_fallback_allowed(key, cache_path) else {}
         if fallback:
-            fallback["sourceName"] = f"{fallback.get('sourceName') or key} · 实时返回为空"
+            append_source_note(fallback, "实时返回为空")
+            # 把「实时那边到底为什么没数据」带下来：不然页面上只有一句「实时返回为空」，
+            # 2026-12-11 那次（实测 login required）得靠翻代码 + 进程外重放才查得出来。
+            live_error = str((source or {}).get("liveError") or "").strip()
+            if live_error:
+                fallback["liveError"] = live_error
+                append_source_note(fallback, live_error, field="subtitle", max_length=200)
             return fallback
         return source if isinstance(source, dict) else {}
     except Exception as exc:
         fallback = cached_source_fallback(key, cache_path, api_key=api_key) if source_fallback_allowed(key, cache_path) else {}
         if fallback:
-            fallback["sourceName"] = f"{fallback.get('sourceName') or key} · 实时失败：{alert_text(exc, 60)}"
+            append_source_note(fallback, f"实时失败：{alert_text(exc, 60)}")
             return fallback
         return source_template(
             id=key,
@@ -17364,7 +17448,12 @@ def aicoin_rest_hint(exc: BaseException) -> str:
     if "local authorized state was not found" in text or "授权" in text:
         return "本机没有有效的 AICoin 授权态"
     if "returned no hot rows" in text:
-        return "官方接口返回了空榜单"
+        # 服务端的真实原因藏在括号里（2026-12-11 实测是 ``login required`` ——
+        # token 还在有效期、端点也通，只是服务端不认这个登录态了）。
+        detail = text.split("returned no hot rows", 1)[1].strip(" ()")
+        if "login" in detail:
+            return "官方接口要求重新登录（login required）"
+        return f"官方接口返回了空榜单（{detail[:40]}）" if detail else "官方接口返回了空榜单"
     return f"官方接口异常（{type(exc).__name__}）"
 
 
@@ -17405,7 +17494,7 @@ def aicoin_unavailable_message(rest_hint: str, client_hint: str) -> str:
     )
 
 
-def aicoin_unavailable(message: str, *, detail: str = "") -> dict[str, Any]:
+def aicoin_unavailable(message: str, *, detail: str = "", reason: str = "") -> dict[str, Any]:
     source = source_template(
         id="aicoin",
         group="aicoin",
@@ -17421,6 +17510,10 @@ def aicoin_unavailable(message: str, *, detail: str = "") -> dict[str, Any]:
     )
     if detail:
         source["detail"] = detail
+    # 短原因单独带一份：回落到缓存时 cached_or_fallback_source 会把它贴到副标题上，
+    # 而不是把「为什么没数据」丢在空卡里（那时卡片已经被缓存替换掉了）。
+    if reason:
+        source["liveError"] = str(reason)[:120]
     return source
 
 
@@ -17623,7 +17716,11 @@ def fetch_aicoin() -> dict[str, Any]:
     if time.time() >= AICOIN_REST_FAILURE["until"]:
         try:
             payload = aicoin_rest_hot_payload()
-            return aicoin_source_from_payload(payload, "AICoin encrypted getHotCoinHour")
+            source = aicoin_source_from_payload(payload, "AICoin encrypted getHotCoinHour")
+            if not source_has_rows(source):
+                # 不抛异常但也没行：同样要留原因，否则回落成缓存后只剩「实时返回为空」。
+                source["liveError"] = f"官方接口返回 0 行（count={payload.get('count')}）"
+            return source
         except Exception as exc:
             rest_exc = exc
             rest_hint = aicoin_rest_hint(exc)
@@ -17637,9 +17734,12 @@ def fetch_aicoin() -> dict[str, Any]:
         payload = aicoin_client_hot_payload()
         return aicoin_source_from_payload(payload, "AICoin desktop CDP getHotCoinHour")
     except Exception as client_exc:
+        client_hint = aicoin_client_hint(client_exc)
         return aicoin_unavailable(
-            aicoin_unavailable_message(rest_hint, aicoin_client_hint(client_exc)),
+            aicoin_unavailable_message(rest_hint, client_hint),
             detail=f"rest: {rest_exc!r} | client: {client_exc!r}",
+            # 冷却期内 rest_hint 是「…（冷却中，N 秒后重试）」，取第一次失败的原始原因。
+            reason=AICOIN_REST_FAILURE.get("reason") or rest_hint or client_hint,
         )
 
 

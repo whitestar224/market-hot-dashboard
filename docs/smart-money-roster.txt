@@ -1,0 +1,91 @@
+聪明钱监控名单 · 2026-12-11
+77 个地址在监控（一行一个：名字 | 链 阈值 | 地址）
+
+【A1 · Elysium 点名的聪明钱｜6 个】
+antiposition | Elysium 100U / BSC 300U | 0xa83b73f5644cde337b61da79589f10ea15548811
+mojoppg | Elysium 100U | 0xe0e8c1d735698060477e79a8e4c20276fc2ec7a7
+nightwing | Elysium 100U | 0x395e9b25043842dde5bcdfe18ec125bde88067f5
+panz.hl | Elysium 100U | 0xf907877022b1e61232aca00661d6fb629b356d4c
+casino | Elysium 100U | 0x7b3d8e939ee08b52d06ab5e6f85791a6007e8d61
+0x9 | Elysium 100U | 0x95657b8a4b37caa05e4b74bdb48c7e3f094c85dc
+
+【A2 · EVM 多链 KOL｜18 个】
+cowboy（EVM） | BSC 200U / ETH 200U / Base 200U | 0xe1e3252b8b2f9bf2a8335389ba8ee62e6ea29407
+阿峰_Afeng | BSC 300U | 0xbf004bff64725914ee36d03b87d6965b0ced4903
+区块日记 | BSC 200U / ETH 200U / Base 200U | 0xc2c6acd377458010713e733e1b21dd6f670d091c
+leslie | BSC 75U / ETH 75U / Base 75U | 0x7942262a7a5637e6eb0eec9b91b55ec232141f87
+TIGER | BSC 100U | 0x57825f68fc7b32eaaa1e90db1fd6cd997b5a4035
+NΞO | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0xe28601398a5448d1147e6e8b0e0c6d686f0d216d
+米神 | BSC 75U | 0xa7d4ffc4eca3c71af150ce302560a9d04a1d2b9f
+CryptoCharming（EVM） | Elysium 100U / BSC 50U / ETH 50U / Base 50U / Robinhood 50U | 0xcc291dcd83bd9f2600cca4d65ae3b724eaf4f5a9
+Hyin·EVM | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0xacd7793d92cd870e56db2372b36e41c59ae4fb40
+yukaz | BSC 500U | 0xa05ec35f7d1eba823cff2ed26aeaed419683742f
+枯坐P小将 | BSC 100U / ETH 100U / Base 100U | 0x2ce9d43d1cba6ae31d7f07bfe0098dfa2d833373
+DV·EVM | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0xbc2255fb3746403cf1858a69cdabd2e9be77c538
+yeon·EVM | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0x54d209d9d224a615e0e5f0476644886897b75e45
+Inq | BSC 50U / ETH 50U / Base 50U / Robinhood 50U | 0x6078ee8a93697c6d67863fcbff77141d9ab358b2
+pons榜5 | BSC 250U / ETH 250U / Base 250U / Robinhood 250U | 0x7e3ba68c49561aae7c23c1d20fef0f1d7615a3ad
+THEO·EVM | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0x5e784c1a19cef648eda4178b5a74e4963b4dc428
+SENSU | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0xa29f940a90ae3dbf8dce7f95a35d19bc8e4296d5
+鸡哥 | BSC 200U / ETH 200U / Base 200U | 0xd59b6a5dc9126ea0ebacd2d8560584b3ce48f62f
+
+【A3 · Solana KOL｜24 个】
+KOL · 4BQ6A…k3xK | Solana 500U | 4BQ6ATUt26GFdiYQfht23iwfKyYD9D7XbL5ATqNGk3xK
+cented | Solana 500U | CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o
+DV | Solana 100U | BCagckXeMChUKrHEd6fKFA1uiWDtcmCXMsqaheLiUPJd
+8kz | Solana 300U | 8zkgFGVZrDLieViwqiXFCydSX6WL5hsxmUu55yBdsNsZ
+decu | Solana 100U | 4vw54BmAogeRV3vPKWyFet5yf8DTLcREzdSzx4rw9Ud9
+zrool | Solana 80U | 99i9uVA7Q56bY22ajKKUfTZTgTeP5yCtVGsrG9J4pDYQ
+Limfork | Solana 250U | BQVz7fQ1WsQmSTMY3umdPEPPTm1sdcBcX9sP7o6kPRmB
+THEO | Solana 300U | Bi4rd5FH5bYEN8scZ7wevxNZyNmKHdaBcvewdPFxYdLt
+trunoest | Solana 300U | ardinRsN1mNYVeoJWTBsWeYeXvuR9UUDGMsCDKpb6AT
+Dior | Solana 300U | 87rRdssFiTJKY4MGARa4G5vQ31hmR7MxSmhzeaJ5AAxJ
+金狗挖掘机 | Solana 300U | J485YzQjuJPLYoFEYjrjxd7NAoLHTiyUU63JwK7kLxRr
+Latuche | Solana 200U | GJA1HEbxGnqBhBifH9uQauzXSB53to5rhDrzmKxhSU65
+Hyin | Solana 500U | 7mGZh58meFf8xsES37bc2hdffEmh8aTDcB2i725Zivyg
+jijo | Solana 300U | 4BdKaxN8G6ka4GYtQQWk4G4dZRUTX2vQH9GcXdBREFUk
+cowboy（Solana） | Solana 250U | 5LCniWCFQFBqcPiZNf1VrRqt4qr73sqfzZHRCYcXS6VS
+K99 | 1000X GEM | Solana 50U | qTB6ryTHBU1tGEVg9a1QiRJh5euRAU3bcDdWubUJ4ne
+CryptoD | Solana 300U | G1pRtSyKuWSjTqRDcazzKBDzqEF96i1xSURpiXj3yFcc
+gake | Solana 500U | DNfuF1L62WWyW3pNakVkyGGFzVVhj4Yr52jSmdTyeBHm
+Ansem | Solana 500U | AVAZvHLR2PcWpDf8BXY4rVxNHYRBytycHkcB5z5QNXYm
+CryptoCharming（大仓） | Solana 100U | HyYvwH1bU8qb82wbhZvsgyVmjJroAv2W8qVyhccWj79P
+7bn | Solana 300U | 7BNaxx6KdUYrjACNQZ9He26NBFoFxujQMAfNLnArLGH5
+CryptoCharming（小仓） | Solana 100U | 4X43DmYRtzLcyv2YRhC8vaTeqB5BTL6jX7LDtzfz47aC
+0xsun | Solana 500U | HUpPyLU8KWisCAr3mzWy2FKT6uuxQ2qGgJQxyTpDoes5
+冷静 | Solana 500U | Ay9wnuZCRTceZJuRpGZnuwYZuWdsviM4cMiCwFoSQiPH
+
+【B · 高门槛 / 待核验｜7 个】
+身份待核验 · a0ed…ff85 | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0xa0ed47a5dc1017db87d3807ecd95750b3ea0ff85
+身份待核验 · 24e9…7ba3 | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0x24e91130ba7fb21f853d709a1ffb8dee99ba7ba3
+身份待核验 · 00fe…19fb | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0x00fe92e51f487407a49ce7f7fab9eaecada119fb
+身份待核验 · a231…04f6 | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0xa23103777a932eb2a99826e01d48f62f954504f6
+(无名)（EVM） | BSC 10,000U | 0xc021a7001e3a4e8bc2f4473af7a20d857a03f59c
+(无名)（EVM） | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0x571d2e2df17fe5a2b83d7d1cae7ea055022efb18
+Bonk Guy (Unipcs)（EVM） | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0x0a6ebed0155edb4b21d92ad02897a626cd90119e
+
+【C · 辅助追踪（不单独弹）｜10 个】
+追踪 · 0x3472…da7e | 仅辅助（BSC/ETH/Base） | 0x3472ccf6209925204b9cf352171ee150904fda7e
+追踪 · 0x7a23…d2e6 | 仅辅助（BSC/ETH/Base） | 0x7a2363a401b2340c7941dd2eeff0196a5078d2e6
+追踪 · 0x877a…aaac | 仅辅助（BSC/ETH/Base） | 0x877af245c61289b24f0c619a4346cdbc68f1aaac
+追踪 · 0x4d96…26f3 | 仅辅助（BSC/ETH/Base） | 0x4d9644d05fe2123b4eafa8d7fd31b0ea430726f3
+追踪 · 0x7e8f…76c5 | 仅辅助（BSC/ETH/Base） | 0x7e8fb0392542812476d9f2d0d71c01d1fa0776c5
+追踪 · 0xddac…2127 | 仅辅助（BSC/ETH/Base） | 0xddac928a240bdace3994c2cc0783d4e29a002127
+追踪 · 0x3391…c07d | 仅辅助（BSC/ETH/Base） | 0x3391a39a1b508e54a361924a26056c01c1c2c07d
+追踪 · 0x01db…d845 | 仅辅助（BSC/ETH/Base） | 0x01db37579e55ce13f4504019025e36047bdad845
+追踪 · 0xeb89…f31d | 仅辅助（BSC/ETH/Base） | 0xeb89055e16ae1c1e42ad6770a7344ff5c7b4f31d
+追踪 · 0xfe27…1e79 | 仅辅助（BSC/ETH/Base） | 0xfe277aa25a4f65a182c0ec135854794eb7131e79
+
+【D · 已停用｜12 个】
+(无名)（Solana） | 已停用 | JDd3hy3gQn2V982mi1zqhNqUw1GfV2UL6g76STojCJPN
+(无名)（Solana） | 已停用 | 8yJFWmVTQq69p6VJxGwpzW7ii7c5J9GRAtHCNMMQPydj
+(无名)（Solana） | 已停用 | DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj
+(无名)（Solana） | 已停用 | BtMBMPkoNbnLF9Xn552guQq528KKXcsNBNNBre3oaQtr
+Bonk Guy (Unipcs)（Solana） | 已停用 | 2heJbC32Tpfcb3nbUb5ER61K11FGZVfVGtVnDm6LDogF
+(无名)（Solana） | 已停用 | 9FNz4MjPUmnJqTf6yEDbL1D4SsHVh7uA8zRHhR5K138r
+(无名)（Solana） | 已停用 | ATFRUwvyMh61w2Ab6AZxUyxsAfiiuG1RqL6iv3Vi9q2B
+(无名)（Solana） | 已停用 | 8rvAsDKeAcEjEkiZMug9k8v1y8mW6gQQiMobd89Uy7qR
+(无名)（Solana） | 已停用 | Gv7CnRo2L2SJ583XEfoKHKbmWK3wNoBDxVoJqMKJR4Nu
+(无名)（Solana） | 已停用 | EnQLCLB7NWojruXXNopgH7jhkwoHihTpuzsrtsM2UCSe
+(无名)（Solana） | 已停用 | 4DdrfiDHpmx55i4SPssxVzS9ZaKLb8qr45NKY9Er9nNh
+Bonk Guy (Unipcs)（Solana） | 已停用 | 5M8ACGKEXG1ojKDTMH3sMqhTihTgHYMSsZc6W8i7QW3Y

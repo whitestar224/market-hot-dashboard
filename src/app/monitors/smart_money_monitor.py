@@ -1004,7 +1004,7 @@ SOLANA_KOL_WALLETS: tuple[dict[str, Any], ...] = (
     {
         "address": "4vw54BmAogeRV3vPKWyFet5yf8DTLcREzdSzx4rw9Ud9",
         "nickname": "decu",
-        "threshold": 200.0,
+        "threshold": 100.0,
         "evidence": (
             "用户 2026-11-17 10:54：「4vw54B…x4rw9Ud9，SOL链KOL，decu的」。"
             "GMGN 档案核对一致：SOL KOL 榜第 1 名，decu / **@notdecu（60,616 粉）**，"
@@ -1012,8 +1012,9 @@ SOLANA_KOL_WALLETS: tuple[dict[str, Any], ...] = (
             "最近 5 笔签名全部失败（与 cented 一样是机器人式刷单）。"
             "GMGN 40 条覆盖 1.0 小时：27 笔买入 = $2×9 试探 + $17~18×9 + "
             "$140, 140, 141, 207, 210, 211, 351；≥100U 7 笔 / ≥300U 只有 1 笔。"
-            "阈值 200U：卡在 $141 → $207 之间，留 4 笔 / 4 个标的，"
-            "把 $2~18 那一坨（18 笔/小时）全滤掉。"
+            "阈值先定 200U（卡在 $141/$207 之间），2026-12-11 11:38 用户拍板降到 **100U**："
+            "他 12-11 那笔 mooncat 是 $183.01（2 笔合计），200U 把它挡在弹窗外；"
+            "降到 100U 后 $140~$210 那档会弹，$2~18 的试探碎单仍被滤掉。"
         ),
     },
     {

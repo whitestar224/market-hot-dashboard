@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>聪明钱监控名单 · 2026-12-11 11:39</title>
+<style>
+  :root { --ink:#1a1a1f; --muted:#6b7280; --line:#e5e7eb; --bg:#f7f8fa; --card:#fff; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:28px 22px 60px; background:var(--bg); color:var(--ink);
+    font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  .wrap { max-width:1180px; margin:0 auto; }
+  h1 { font-size:23px; margin:0 0 6px; letter-spacing:-.2px; }
+  .sub { color:var(--muted); font-size:13px; margin-bottom:20px; }
+  .stats { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:18px; }
+  .stat { background:var(--card); border:1px solid var(--line); border-radius:12px;
+    padding:12px 18px; min-width:132px; }
+  .stat b { display:block; font-size:22px; line-height:1.2; }
+  .stat span { color:var(--muted); font-size:12px; }
+  .toolbar { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:0 0 22px; }
+  .btn { border:1px solid #4b5563; background:#1f2937; color:#fff; border-radius:9px;
+    padding:9px 16px; font-size:13.5px; cursor:pointer; }
+  .btn:hover { background:#111827; }
+  .btn.done { background:#15803d; border-color:#15803d; }
+  .tip { color:var(--muted); font-size:12.5px; }
+  details { margin-bottom:22px; background:var(--card); border:1px solid var(--line);
+    border-radius:12px; padding:12px 16px; }
+  summary { cursor:pointer; color:#374151; font-size:13.5px; }
+  pre { margin:12px 0 0; padding:14px; background:#0f1115; color:#e5e7eb; border-radius:9px;
+    font:12px/1.7 ui-monospace,Consolas,monospace; white-space:pre-wrap; word-break:break-all;
+    max-height:420px; overflow:auto; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:14px;
+    padding:18px 20px 8px; margin-bottom:18px; }
+  h2 { font-size:16px; margin:0 0 4px; display:flex; align-items:center; gap:8px; }
+  .dot { width:9px; height:9px; border-radius:50%; display:inline-block; }
+  .count { margin-left:auto; font-weight:400; color:var(--muted); font-size:13px; }
+  .note { color:var(--muted); font-size:12.5px; margin:0 0 12px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; table-layout:fixed; }
+  th { text-align:left; font-weight:600; color:var(--muted); font-size:12px;
+    padding:6px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th:nth-child(1) { width:38%; }
+  th:nth-child(2) { width:34%; }
+  th:nth-child(3), th:nth-child(4) { width:7%; text-align:right; }
+  th:nth-child(5) { width:14%; }
+  td { padding:8px; border-bottom:1px solid #f1f2f4; vertical-align:top; }
+  tr:last-child td { border-bottom:none; }
+  .who { min-width:0; }
+  .name { font-weight:600; display:block; }
+  .addr { display:block; font-family:ui-monospace,Consolas,monospace; font-size:11.5px;
+    color:#4b5563; line-height:1.45; word-break:break-all; user-select:all; }
+  .num { text-align:right; color:var(--muted); font-variant-numeric:tabular-nums; }
+  .when { color:var(--muted); white-space:nowrap; }
+  .chip { display:inline-block; background:#eef2ff; color:#3730a3; border-radius:6px;
+    padding:1px 7px; font-size:11.5px; margin:1px 4px 1px 0; white-space:nowrap; }
+  .chip b { font-weight:700; }
+  .chip-off { background:#f3f4f6; color:#9ca3af; text-decoration:line-through; }
+  .row-silent .name, .row-silent .addr { color:#9ca3af; }
+  footer { color:var(--muted); font-size:12px; margin-top:26px; line-height:1.8; }
+  code { background:#f1f2f4; border-radius:4px; padding:1px 5px; font-size:12px; }
+</style></head>
+<body><div class="wrap">
+  <h1>聪明钱监控名单</h1>
+  <div class="sub">生成于 2026-12-11 11:39 · 数据源 <code>smart_money_monitor.sqlite</code>
+    · 按「人（地址）」聚合，不按链拆行 · 地址均为完整值</div>
+
+  <div class="stats">
+    <div class="stat"><b>77</b><span>独立地址</span></div>
+    <div class="stat"><b>48</b><span>会弹窗的 KOL</span></div>
+    <div class="stat"><b>10</b><span>辅助追踪</span></div>
+    <div class="stat"><b>142/158</b><span>链记录 启用/总计</span></div>
+  </div>
+  <div class="sub">启用的链：Elysium 7 · BSC 36 · ETH 30 · Base 30 · Robinhood 15 · Solana 24</div>
+
+  <div class="toolbar">
+    <button class="btn" id="copy-btn">复制纯文本名单（可直接贴到 X）</button>
+    <span class="tip" id="copy-tip">一行一个钱包：名字 | 链 阈值 | 完整地址</span>
+  </div>
+  <details>
+    <summary>展开纯文本（共 91 行，也可手动全选复制）</summary>
+    <pre id="plain-text">聪明钱监控名单 · 2026-12-11
+77 个地址在监控（一行一个：名字 | 链 阈值 | 地址）
+
+【A1 · Elysium 点名的聪明钱｜6 个】
+antiposition | Elysium 100U / BSC 300U | 0xa83b73f5644cde337b61da79589f10ea15548811
+mojoppg | Elysium 100U | 0xe0e8c1d735698060477e79a8e4c20276fc2ec7a7
+nightwing | Elysium 100U | 0x395e9b25043842dde5bcdfe18ec125bde88067f5
+panz.hl | Elysium 100U | 0xf907877022b1e61232aca00661d6fb629b356d4c
+casino | Elysium 100U | 0x7b3d8e939ee08b52d06ab5e6f85791a6007e8d61
+0x9 | Elysium 100U | 0x95657b8a4b37caa05e4b74bdb48c7e3f094c85dc
+
+【A2 · EVM 多链 KOL｜18 个】
+cowboy（EVM） | BSC 200U / ETH 200U / Base 200U | 0xe1e3252b8b2f9bf2a8335389ba8ee62e6ea29407
+阿峰_Afeng | BSC 300U | 0xbf004bff64725914ee36d03b87d6965b0ced4903
+区块日记 | BSC 200U / ETH 200U / Base 200U | 0xc2c6acd377458010713e733e1b21dd6f670d091c
+leslie | BSC 75U / ETH 75U / Base 75U | 0x7942262a7a5637e6eb0eec9b91b55ec232141f87
+TIGER | BSC 100U | 0x57825f68fc7b32eaaa1e90db1fd6cd997b5a4035
+NΞO | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0xe28601398a5448d1147e6e8b0e0c6d686f0d216d
+米神 | BSC 75U | 0xa7d4ffc4eca3c71af150ce302560a9d04a1d2b9f
+CryptoCharming（EVM） | Elysium 100U / BSC 50U / ETH 50U / Base 50U / Robinhood 50U | 0xcc291dcd83bd9f2600cca4d65ae3b724eaf4f5a9
+Hyin·EVM | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0xacd7793d92cd870e56db2372b36e41c59ae4fb40
+yukaz | BSC 500U | 0xa05ec35f7d1eba823cff2ed26aeaed419683742f
+枯坐P小将 | BSC 100U / ETH 100U / Base 100U | 0x2ce9d43d1cba6ae31d7f07bfe0098dfa2d833373
+DV·EVM | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0xbc2255fb3746403cf1858a69cdabd2e9be77c538
+yeon·EVM | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0x54d209d9d224a615e0e5f0476644886897b75e45
+Inq | BSC 50U / ETH 50U / Base 50U / Robinhood 50U | 0x6078ee8a93697c6d67863fcbff77141d9ab358b2
+pons榜5 | BSC 250U / ETH 250U / Base 250U / Robinhood 250U | 0x7e3ba68c49561aae7c23c1d20fef0f1d7615a3ad
+THEO·EVM | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0x5e784c1a19cef648eda4178b5a74e4963b4dc428
+SENSU | BSC 100U / ETH 100U / Base 100U / Robinhood 100U | 0xa29f940a90ae3dbf8dce7f95a35d19bc8e4296d5
+鸡哥 | BSC 200U / ETH 200U / Base 200U | 0xd59b6a5dc9126ea0ebacd2d8560584b3ce48f62f
+
+【A3 · Solana KOL｜24 个】
+KOL · 4BQ6A…k3xK | Solana 500U | 4BQ6ATUt26GFdiYQfht23iwfKyYD9D7XbL5ATqNGk3xK
+cented | Solana 500U | CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o
+DV | Solana 100U | BCagckXeMChUKrHEd6fKFA1uiWDtcmCXMsqaheLiUPJd
+8kz | Solana 300U | 8zkgFGVZrDLieViwqiXFCydSX6WL5hsxmUu55yBdsNsZ
+decu | Solana 100U | 4vw54BmAogeRV3vPKWyFet5yf8DTLcREzdSzx4rw9Ud9
+zrool | Solana 80U | 99i9uVA7Q56bY22ajKKUfTZTgTeP5yCtVGsrG9J4pDYQ
+Limfork | Solana 250U | BQVz7fQ1WsQmSTMY3umdPEPPTm1sdcBcX9sP7o6kPRmB
+THEO | Solana 300U | Bi4rd5FH5bYEN8scZ7wevxNZyNmKHdaBcvewdPFxYdLt
+trunoest | Solana 300U | ardinRsN1mNYVeoJWTBsWeYeXvuR9UUDGMsCDKpb6AT
+Dior | Solana 300U | 87rRdssFiTJKY4MGARa4G5vQ31hmR7MxSmhzeaJ5AAxJ
+金狗挖掘机 | Solana 300U | J485YzQjuJPLYoFEYjrjxd7NAoLHTiyUU63JwK7kLxRr
+Latuche | Solana 200U | GJA1HEbxGnqBhBifH9uQauzXSB53to5rhDrzmKxhSU65
+Hyin | Solana 500U | 7mGZh58meFf8xsES37bc2hdffEmh8aTDcB2i725Zivyg
+jijo | Solana 300U | 4BdKaxN8G6ka4GYtQQWk4G4dZRUTX2vQH9GcXdBREFUk
+cowboy（Solana） | Solana 250U | 5LCniWCFQFBqcPiZNf1VrRqt4qr73sqfzZHRCYcXS6VS
+K99 | 1000X GEM | Solana 50U | qTB6ryTHBU1tGEVg9a1QiRJh5euRAU3bcDdWubUJ4ne
+CryptoD | Solana 300U | G1pRtSyKuWSjTqRDcazzKBDzqEF96i1xSURpiXj3yFcc
+gake | Solana 500U | DNfuF1L62WWyW3pNakVkyGGFzVVhj4Yr52jSmdTyeBHm
+Ansem | Solana 500U | AVAZvHLR2PcWpDf8BXY4rVxNHYRBytycHkcB5z5QNXYm
+CryptoCharming（大仓） | Solana 100U | HyYvwH1bU8qb82wbhZvsgyVmjJroAv2W8qVyhccWj79P
+7bn | Solana 300U | 7BNaxx6KdUYrjACNQZ9He26NBFoFxujQMAfNLnArLGH5
+CryptoCharming（小仓） | Solana 100U | 4X43DmYRtzLcyv2YRhC8vaTeqB5BTL6jX7LDtzfz47aC
+0xsun | Solana 500U | HUpPyLU8KWisCAr3mzWy2FKT6uuxQ2qGgJQxyTpDoes5
+冷静 | Solana 500U | Ay9wnuZCRTceZJuRpGZnuwYZuWdsviM4cMiCwFoSQiPH
+
+【B · 高门槛 / 待核验｜7 个】
+身份待核验 · a0ed…ff85 | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0xa0ed47a5dc1017db87d3807ecd95750b3ea0ff85
+身份待核验 · 24e9…7ba3 | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0x24e91130ba7fb21f853d709a1ffb8dee99ba7ba3
+身份待核验 · 00fe…19fb | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0x00fe92e51f487407a49ce7f7fab9eaecada119fb
+身份待核验 · a231…04f6 | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0xa23103777a932eb2a99826e01d48f62f954504f6
+(无名)（EVM） | BSC 10,000U | 0xc021a7001e3a4e8bc2f4473af7a20d857a03f59c
+(无名)（EVM） | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0x571d2e2df17fe5a2b83d7d1cae7ea055022efb18
+Bonk Guy (Unipcs)（EVM） | BSC 10,000U / ETH 10,000U / Base 10,000U / Robinhood 10,000U | 0x0a6ebed0155edb4b21d92ad02897a626cd90119e
+
+【C · 辅助追踪（不单独弹）｜10 个】
+追踪 · 0x3472…da7e | 仅辅助（BSC/ETH/Base） | 0x3472ccf6209925204b9cf352171ee150904fda7e
+追踪 · 0x7a23…d2e6 | 仅辅助（BSC/ETH/Base） | 0x7a2363a401b2340c7941dd2eeff0196a5078d2e6
+追踪 · 0x877a…aaac | 仅辅助（BSC/ETH/Base） | 0x877af245c61289b24f0c619a4346cdbc68f1aaac
+追踪 · 0x4d96…26f3 | 仅辅助（BSC/ETH/Base） | 0x4d9644d05fe2123b4eafa8d7fd31b0ea430726f3
+追踪 · 0x7e8f…76c5 | 仅辅助（BSC/ETH/Base） | 0x7e8fb0392542812476d9f2d0d71c01d1fa0776c5
+追踪 · 0xddac…2127 | 仅辅助（BSC/ETH/Base） | 0xddac928a240bdace3994c2cc0783d4e29a002127
+追踪 · 0x3391…c07d | 仅辅助（BSC/ETH/Base） | 0x3391a39a1b508e54a361924a26056c01c1c2c07d
+追踪 · 0x01db…d845 | 仅辅助（BSC/ETH/Base） | 0x01db37579e55ce13f4504019025e36047bdad845
+追踪 · 0xeb89…f31d | 仅辅助（BSC/ETH/Base） | 0xeb89055e16ae1c1e42ad6770a7344ff5c7b4f31d
+追踪 · 0xfe27…1e79 | 仅辅助（BSC/ETH/Base） | 0xfe277aa25a4f65a182c0ec135854794eb7131e79
+
+【D · 已停用｜12 个】
+(无名)（Solana） | 已停用 | JDd3hy3gQn2V982mi1zqhNqUw1GfV2UL6g76STojCJPN
+(无名)（Solana） | 已停用 | 8yJFWmVTQq69p6VJxGwpzW7ii7c5J9GRAtHCNMMQPydj
+(无名)（Solana） | 已停用 | DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj
+(无名)（Solana） | 已停用 | BtMBMPkoNbnLF9Xn552guQq528KKXcsNBNNBre3oaQtr
+Bonk Guy (Unipcs)（Solana） | 已停用 | 2heJbC32Tpfcb3nbUb5ER61K11FGZVfVGtVnDm6LDogF
+(无名)（Solana） | 已停用 | 9FNz4MjPUmnJqTf6yEDbL1D4SsHVh7uA8zRHhR5K138r
+(无名)（Solana） | 已停用 | ATFRUwvyMh61w2Ab6AZxUyxsAfiiuG1RqL6iv3Vi9q2B
+(无名)（Solana） | 已停用 | 8rvAsDKeAcEjEkiZMug9k8v1y8mW6gQQiMobd89Uy7qR
+(无名)（Solana） | 已停用 | Gv7CnRo2L2SJ583XEfoKHKbmWK3wNoBDxVoJqMKJR4Nu
+(无名)（Solana） | 已停用 | EnQLCLB7NWojruXXNopgH7jhkwoHihTpuzsrtsM2UCSe
+(无名)（Solana） | 已停用 | 4DdrfiDHpmx55i4SPssxVzS9ZaKLb8qr45NKY9Er9nNh
+Bonk Guy (Unipcs)（Solana） | 已停用 | 5M8ACGKEXG1ojKDTMH3sMqhTihTgHYMSsZc6W8i7QW3Y</pre>
+  </details>
+
+
+  <section>
+    <h2><span class="dot" style="background:#7c5cff"></span>Elysium 点名的聪明钱
+      <span class="count">6</span></h2>
+    <p class="note">用户逐个点名要的：阈值 100U，主战场 Elysium（个别同时挂 BSC）</p>
+    <table>
+      <thead><tr>
+        <th>名字 / 地址</th><th>链 · 阈值</th><th>近 7 天</th><th>累计</th><th>最近动静</th>
+      </tr></thead>
+      <tbody><tr class=""><td class="who"><span class="name" title="Elysium 聪明钱（用户点名） / 用户点名 · BSC 聪明钱">antiposition</span><span class="addr">0xa83b73f5644cde337b61da79589f10ea15548811</span></td><td><span class="chip">Elysium <b>100U</b></span><span class="chip">BSC <b>300U</b></span><span class="chip chip-off" title="ETH 已停用">ETH · 停用</span><span class="chip chip-off" title="Base 已停用">Base · 停用</span></td><td class="num">538</td><td class="num">3372</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="Elysium 聪明钱（用户点名）">mojoppg</span><span class="addr">0xe0e8c1d735698060477e79a8e4c20276fc2ec7a7</span></td><td><span class="chip">Elysium <b>100U</b></span></td><td class="num">20</td><td class="num">21</td><td class="when">19.2 小时前</td></tr><tr class=""><td class="who"><span class="name" title="Elysium 聪明钱（用户点名）">nightwing</span><span class="addr">0x395e9b25043842dde5bcdfe18ec125bde88067f5</span></td><td><span class="chip">Elysium <b>100U</b></span></td><td class="num">9</td><td class="num">17</td><td class="when">4.4 天前</td></tr><tr class=""><td class="who"><span class="name" title="Elysium 聪明钱（用户点名）">panz.hl</span><span class="addr">0xf907877022b1e61232aca00661d6fb629b356d4c</span></td><td><span class="chip">Elysium <b>100U</b></span></td><td class="num"></td><td class="num">133</td><td class="when">9.1 天前</td></tr><tr class=""><td class="who"><span class="name" title="Elysium 聪明钱（用户点名）">casino</span><span class="addr">0x7b3d8e939ee08b52d06ab5e6f85791a6007e8d61</span></td><td><span class="chip">Elysium <b>100U</b></span></td><td class="num"></td><td class="num">53</td><td class="when">29.9 天前</td></tr><tr class=""><td class="who"><span class="name" title="Elysium 聪明钱（用户点名）">0x9</span><span class="addr">0x95657b8a4b37caa05e4b74bdb48c7e3f094c85dc</span></td><td><span class="chip">Elysium <b>100U</b></span></td><td class="num"></td><td class="num">6</td><td class="when">8.5 天前</td></tr></tbody>
+    </table>
+  </section>
+  <section>
+    <h2><span class="dot" style="background:#0b7285"></span>EVM 多链 KOL
+      <span class="count">18</span></h2>
+    <p class="note">一条地址同时覆盖 BSC / ETH / Base / Robinhood（含 Elysium 的会标出来）</p>
+    <table>
+      <thead><tr>
+        <th>名字 / 地址</th><th>链 · 阈值</th><th>近 7 天</th><th>累计</th><th>最近动静</th>
+      </tr></thead>
+      <tbody><tr class=""><td class="who"><span class="name" title="用户提供 · KOL">cowboy（EVM）</span><span class="addr">0xe1e3252b8b2f9bf2a8335389ba8ee62e6ea29407</span></td><td><span class="chip">BSC <b>200U</b></span><span class="chip">ETH <b>200U</b></span><span class="chip">Base <b>200U</b></span></td><td class="num">317</td><td class="num">1730</td><td class="when">12.6 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户提供 · GMGN KOL">阿峰_Afeng</span><span class="addr">0xbf004bff64725914ee36d03b87d6965b0ced4903</span></td><td><span class="chip">BSC <b>300U</b></span></td><td class="num">202</td><td class="num">3376</td><td class="when">12.8 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">区块日记</span><span class="addr">0xc2c6acd377458010713e733e1b21dd6f670d091c</span></td><td><span class="chip">BSC <b>200U</b></span><span class="chip">ETH <b>200U</b></span><span class="chip">Base <b>200U</b></span></td><td class="num">169</td><td class="num">1071</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">leslie</span><span class="addr">0x7942262a7a5637e6eb0eec9b91b55ec232141f87</span></td><td><span class="chip">BSC <b>75U</b></span><span class="chip">ETH <b>75U</b></span><span class="chip">Base <b>75U</b></span></td><td class="num">134</td><td class="num">1520</td><td class="when">13.2 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">TIGER</span><span class="addr">0x57825f68fc7b32eaaa1e90db1fd6cd997b5a4035</span></td><td><span class="chip">BSC <b>100U</b></span></td><td class="num">84</td><td class="num">339</td><td class="when">13.3 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户提供 · Robinhood 链">NΞO</span><span class="addr">0xe28601398a5448d1147e6e8b0e0c6d686f0d216d</span></td><td><span class="chip">BSC <b>100U</b></span><span class="chip">ETH <b>100U</b></span><span class="chip">Base <b>100U</b></span><span class="chip">Robinhood <b>100U</b></span></td><td class="num">75</td><td class="num">345</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · BSC 聪明钱">米神</span><span class="addr">0xa7d4ffc4eca3c71af150ce302560a9d04a1d2b9f</span></td><td><span class="chip">BSC <b>75U</b></span><span class="chip chip-off" title="ETH 已停用">ETH · 停用</span><span class="chip chip-off" title="Base 已停用">Base · 停用</span></td><td class="num">48</td><td class="num">398</td><td class="when">12.9 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户提供 · Robinhood 链 / 用户点名 · Elysium 链">CryptoCharming（EVM）</span><span class="addr">0xcc291dcd83bd9f2600cca4d65ae3b724eaf4f5a9</span></td><td><span class="chip">Elysium <b>100U</b></span><span class="chip">BSC <b>50U</b></span><span class="chip">ETH <b>50U</b></span><span class="chip">Base <b>50U</b></span><span class="chip">Robinhood <b>50U</b></span></td><td class="num">43</td><td class="num">263</td><td class="when">12.9 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL（EVM）">Hyin·EVM</span><span class="addr">0xacd7793d92cd870e56db2372b36e41c59ae4fb40</span></td><td><span class="chip">BSC <b>100U</b></span><span class="chip">ETH <b>100U</b></span><span class="chip">Base <b>100U</b></span><span class="chip">Robinhood <b>100U</b></span></td><td class="num">36</td><td class="num">60</td><td class="when">13.0 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">yukaz</span><span class="addr">0xa05ec35f7d1eba823cff2ed26aeaed419683742f</span></td><td><span class="chip">BSC <b>500U</b></span></td><td class="num">28</td><td class="num">305</td><td class="when">13.5 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">枯坐P小将</span><span class="addr">0x2ce9d43d1cba6ae31d7f07bfe0098dfa2d833373</span></td><td><span class="chip">BSC <b>100U</b></span><span class="chip">ETH <b>100U</b></span><span class="chip">Base <b>100U</b></span></td><td class="num">17</td><td class="num">236</td><td class="when">13.9 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL（EVM）">DV·EVM</span><span class="addr">0xbc2255fb3746403cf1858a69cdabd2e9be77c538</span></td><td><span class="chip">BSC <b>100U</b></span><span class="chip">ETH <b>100U</b></span><span class="chip">Base <b>100U</b></span><span class="chip">Robinhood <b>100U</b></span></td><td class="num">11</td><td class="num">16</td><td class="when">16.3 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL（EVM）">yeon·EVM</span><span class="addr">0x54d209d9d224a615e0e5f0476644886897b75e45</span></td><td><span class="chip">BSC <b>100U</b></span><span class="chip">ETH <b>100U</b></span><span class="chip">Base <b>100U</b></span><span class="chip">Robinhood <b>100U</b></span></td><td class="num">10</td><td class="num">12</td><td class="when">1.6 天前</td></tr><tr class=""><td class="who"><span class="name" title="Inq5️⃣连杆提供">Inq</span><span class="addr">0x6078ee8a93697c6d67863fcbff77141d9ab358b2</span></td><td><span class="chip">BSC <b>50U</b></span><span class="chip">ETH <b>50U</b></span><span class="chip">Base <b>50U</b></span><span class="chip">Robinhood <b>50U</b></span></td><td class="num"></td><td class="num">1672</td><td class="when">15.2 天前</td></tr><tr class=""><td class="who"><span class="name" title="@whitestar224">pons榜5</span><span class="addr">0x7e3ba68c49561aae7c23c1d20fef0f1d7615a3ad</span></td><td><span class="chip">BSC <b>250U</b></span><span class="chip">ETH <b>250U</b></span><span class="chip">Base <b>250U</b></span><span class="chip">Robinhood <b>250U</b></span></td><td class="num"></td><td class="num">36</td><td class="when">17.8 天前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · GMGN 公开钱包（EVM）">THEO·EVM</span><span class="addr">0x5e784c1a19cef648eda4178b5a74e4963b4dc428</span></td><td><span class="chip">BSC <b>100U</b></span><span class="chip">ETH <b>100U</b></span><span class="chip">Base <b>100U</b></span><span class="chip">Robinhood <b>100U</b></span></td><td class="num"></td><td class="num">9</td><td class="when">17.9 天前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL（EVM）">SENSU</span><span class="addr">0xa29f940a90ae3dbf8dce7f95a35d19bc8e4296d5</span></td><td><span class="chip">BSC <b>100U</b></span><span class="chip">ETH <b>100U</b></span><span class="chip">Base <b>100U</b></span><span class="chip">Robinhood <b>100U</b></span></td><td class="num"></td><td class="num">7</td><td class="when">13.6 天前</td></tr><tr class="row-silent"><td class="who"><span class="name" title="用户点名 · KOL">鸡哥</span><span class="addr">0xd59b6a5dc9126ea0ebacd2d8560584b3ce48f62f</span></td><td><span class="chip">BSC <b>200U</b></span><span class="chip">ETH <b>200U</b></span><span class="chip">Base <b>200U</b></span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr></tbody>
+    </table>
+  </section>
+  <section>
+    <h2><span class="dot" style="background:#2b8a3e"></span>Solana KOL
+      <span class="count">24</span></h2>
+    <p class="note">Solana 专属地址；同车口径是「任意 3 人 + 钱闸」</p>
+    <table>
+      <thead><tr>
+        <th>名字 / 地址</th><th>链 · 阈值</th><th>近 7 天</th><th>累计</th><th>最近动静</th>
+      </tr></thead>
+      <tbody><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">KOL · 4BQ6A…k3xK</span><span class="addr">4BQ6ATUt26GFdiYQfht23iwfKyYD9D7XbL5ATqNGk3xK</span></td><td><span class="chip">Solana <b>500U</b></span></td><td class="num">4273</td><td class="num">16115</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="@whitestar224">cented</span><span class="addr">CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o</span></td><td><span class="chip">Solana <b>500U</b></span></td><td class="num">2212</td><td class="num">5902</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">DV</span><span class="addr">BCagckXeMChUKrHEd6fKFA1uiWDtcmCXMsqaheLiUPJd</span></td><td><span class="chip">Solana <b>100U</b></span></td><td class="num">1699</td><td class="num">2625</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">8kz</span><span class="addr">8zkgFGVZrDLieViwqiXFCydSX6WL5hsxmUu55yBdsNsZ</span></td><td><span class="chip">Solana <b>300U</b></span></td><td class="num">1504</td><td class="num">5302</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">decu</span><span class="addr">4vw54BmAogeRV3vPKWyFet5yf8DTLcREzdSzx4rw9Ud9</span></td><td><span class="chip">Solana <b>100U</b></span></td><td class="num">1136</td><td class="num">2317</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">zrool</span><span class="addr">99i9uVA7Q56bY22ajKKUfTZTgTeP5yCtVGsrG9J4pDYQ</span></td><td><span class="chip">Solana <b>80U</b></span></td><td class="num">629</td><td class="num">2140</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户提供 · Solana">Limfork</span><span class="addr">BQVz7fQ1WsQmSTMY3umdPEPPTm1sdcBcX9sP7o6kPRmB</span></td><td><span class="chip">Solana <b>250U</b></span></td><td class="num">622</td><td class="num">1990</td><td class="when">1.8 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户提供 · Solana">THEO</span><span class="addr">Bi4rd5FH5bYEN8scZ7wevxNZyNmKHdaBcvewdPFxYdLt</span></td><td><span class="chip">Solana <b>300U</b></span></td><td class="num">445</td><td class="num">1041</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">trunoest</span><span class="addr">ardinRsN1mNYVeoJWTBsWeYeXvuR9UUDGMsCDKpb6AT</span></td><td><span class="chip">Solana <b>300U</b></span></td><td class="num">200</td><td class="num">1178</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">Dior</span><span class="addr">87rRdssFiTJKY4MGARa4G5vQ31hmR7MxSmhzeaJ5AAxJ</span></td><td><span class="chip">Solana <b>300U</b></span></td><td class="num">185</td><td class="num">933</td><td class="when">18.2 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">金狗挖掘机</span><span class="addr">J485YzQjuJPLYoFEYjrjxd7NAoLHTiyUU63JwK7kLxRr</span></td><td><span class="chip">Solana <b>300U</b></span></td><td class="num">172</td><td class="num">541</td><td class="when">1.5 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">Latuche</span><span class="addr">GJA1HEbxGnqBhBifH9uQauzXSB53to5rhDrzmKxhSU65</span></td><td><span class="chip">Solana <b>200U</b></span></td><td class="num">127</td><td class="num">803</td><td class="when">1.5 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">Hyin</span><span class="addr">7mGZh58meFf8xsES37bc2hdffEmh8aTDcB2i725Zivyg</span></td><td><span class="chip">Solana <b>500U</b></span></td><td class="num">88</td><td class="num">206</td><td class="when">1.4 小时前</td></tr><tr class=""><td class="who"><span class="name" title="@whitestar224">jijo</span><span class="addr">4BdKaxN8G6ka4GYtQQWk4G4dZRUTX2vQH9GcXdBREFUk</span></td><td><span class="chip">Solana <b>300U</b></span></td><td class="num">64</td><td class="num">171</td><td class="when">1.4 天前</td></tr><tr class=""><td class="who"><span class="name" title="用户提供 · KOL">cowboy（Solana）</span><span class="addr">5LCniWCFQFBqcPiZNf1VrRqt4qr73sqfzZHRCYcXS6VS</span></td><td><span class="chip">Solana <b>250U</b></span></td><td class="num">51</td><td class="num">314</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">K99 | 1000X GEM</span><span class="addr">qTB6ryTHBU1tGEVg9a1QiRJh5euRAU3bcDdWubUJ4ne</span></td><td><span class="chip">Solana <b>50U</b></span></td><td class="num">19</td><td class="num">29</td><td class="when">2.0 天前</td></tr><tr class=""><td class="who"><span class="name" title="用户提供 2026-12-10">CryptoD</span><span class="addr">G1pRtSyKuWSjTqRDcazzKBDzqEF96i1xSURpiXj3yFcc</span></td><td><span class="chip">Solana <b>300U</b></span></td><td class="num">9</td><td class="num">9</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">gake</span><span class="addr">DNfuF1L62WWyW3pNakVkyGGFzVVhj4Yr52jSmdTyeBHm</span></td><td><span class="chip">Solana <b>500U</b></span></td><td class="num">4</td><td class="num">6</td><td class="when">23.5 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">Ansem</span><span class="addr">AVAZvHLR2PcWpDf8BXY4rVxNHYRBytycHkcB5z5QNXYm</span></td><td><span class="chip">Solana <b>500U</b></span></td><td class="num">1</td><td class="num">10</td><td class="when">2.0 天前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · Solana 公开钱包（大仓）">CryptoCharming（大仓）</span><span class="addr">HyYvwH1bU8qb82wbhZvsgyVmjJroAv2W8qVyhccWj79P</span></td><td><span class="chip">Solana <b>100U</b></span></td><td class="num">1</td><td class="num">3</td><td class="when">6.0 天前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · KOL">7bn</span><span class="addr">7BNaxx6KdUYrjACNQZ9He26NBFoFxujQMAfNLnArLGH5</span></td><td><span class="chip">Solana <b>300U</b></span></td><td class="num"></td><td class="num">33</td><td class="when">24.0 天前</td></tr><tr class=""><td class="who"><span class="name" title="用户点名 · Solana 公开钱包（小仓）">CryptoCharming（小仓）</span><span class="addr">4X43DmYRtzLcyv2YRhC8vaTeqB5BTL6jX7LDtzfz47aC</span></td><td><span class="chip">Solana <b>100U</b></span></td><td class="num"></td><td class="num">3</td><td class="when">26.7 天前</td></tr><tr class="row-silent"><td class="who"><span class="name" title="用户点名 · KOL">0xsun</span><span class="addr">HUpPyLU8KWisCAr3mzWy2FKT6uuxQ2qGgJQxyTpDoes5</span></td><td><span class="chip">Solana <b>500U</b></span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr><tr class="row-silent"><td class="who"><span class="name" title="用户点名 · KOL">冷静</span><span class="addr">Ay9wnuZCRTceZJuRpGZnuwYZuWdsviM4cMiCwFoSQiPH</span></td><td><span class="chip">Solana <b>500U</b></span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr></tbody>
+    </table>
+  </section>
+  <section>
+    <h2><span class="dot" style="background:#c92a2a"></span>高门槛 / 待核验
+      <span class="count">7</span></h2>
+    <p class="note">阈值 1 万 U，或名字还是「身份待核验 · 0x…」—— 基本不会响</p>
+    <table>
+      <thead><tr>
+        <th>名字 / 地址</th><th>链 · 阈值</th><th>近 7 天</th><th>累计</th><th>最近动静</th>
+      </tr></thead>
+      <tbody><tr class=""><td class="who"><span class="name" title="Inq5️⃣连杆提供">身份待核验 · a0ed…ff85</span><span class="addr">0xa0ed47a5dc1017db87d3807ecd95750b3ea0ff85</span></td><td><span class="chip">BSC <b>10,000U</b></span><span class="chip">ETH <b>10,000U</b></span><span class="chip">Base <b>10,000U</b></span><span class="chip">Robinhood <b>10,000U</b></span></td><td class="num"></td><td class="num">1932</td><td class="when">15.2 天前</td></tr><tr class=""><td class="who"><span class="name" title="Inq5️⃣连杆提供">身份待核验 · 24e9…7ba3</span><span class="addr">0x24e91130ba7fb21f853d709a1ffb8dee99ba7ba3</span></td><td><span class="chip">BSC <b>10,000U</b></span><span class="chip">ETH <b>10,000U</b></span><span class="chip">Base <b>10,000U</b></span><span class="chip">Robinhood <b>10,000U</b></span></td><td class="num"></td><td class="num">147</td><td class="when">2.5 个月前</td></tr><tr class=""><td class="who"><span class="name" title="Inq5️⃣连杆提供">身份待核验 · 00fe…19fb</span><span class="addr">0x00fe92e51f487407a49ce7f7fab9eaecada119fb</span></td><td><span class="chip">BSC <b>10,000U</b></span><span class="chip">ETH <b>10,000U</b></span><span class="chip">Base <b>10,000U</b></span><span class="chip">Robinhood <b>10,000U</b></span></td><td class="num"></td><td class="num">133</td><td class="when">2.5 个月前</td></tr><tr class=""><td class="who"><span class="name" title="Inq5️⃣连杆提供">身份待核验 · a231…04f6</span><span class="addr">0xa23103777a932eb2a99826e01d48f62f954504f6</span></td><td><span class="chip">BSC <b>10,000U</b></span><span class="chip">ETH <b>10,000U</b></span><span class="chip">Base <b>10,000U</b></span><span class="chip">Robinhood <b>10,000U</b></span></td><td class="num"></td><td class="num">133</td><td class="when">2.5 个月前</td></tr><tr class="row-silent"><td class="who"><span class="name" title="@ai_9684xtpa">(无名)（EVM）</span><span class="addr">0xc021a7001e3a4e8bc2f4473af7a20d857a03f59c</span></td><td><span class="chip">BSC <b>10,000U</b></span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr><tr class="row-silent"><td class="who"><span class="name" title="@whitestar224">(无名)（EVM）</span><span class="addr">0x571d2e2df17fe5a2b83d7d1cae7ea055022efb18</span></td><td><span class="chip">BSC <b>10,000U</b></span><span class="chip">ETH <b>10,000U</b></span><span class="chip">Base <b>10,000U</b></span><span class="chip">Robinhood <b>10,000U</b></span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr><tr class="row-silent"><td class="who"><span class="name" title="Bonk Guy 公开钱包">Bonk Guy (Unipcs)（EVM）</span><span class="addr">0x0a6ebed0155edb4b21d92ad02897a626cd90119e</span></td><td><span class="chip">BSC <b>10,000U</b></span><span class="chip">ETH <b>10,000U</b></span><span class="chip">Base <b>10,000U</b></span><span class="chip">Robinhood <b>10,000U</b></span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr></tbody>
+    </table>
+  </section>
+  <section>
+    <h2><span class="dot" style="background:#5f3dc4"></span>辅助追踪（不单独弹）
+      <span class="count">10</span></h2>
+    <p class="note">阈值 10 亿 U，只用来凑「同车人数」与身份判定</p>
+    <table>
+      <thead><tr>
+        <th>名字 / 地址</th><th>链 · 阈值</th><th>近 7 天</th><th>累计</th><th>最近动静</th>
+      </tr></thead>
+      <tbody><tr class=""><td class="who"><span class="name" title="用户追踪钱包清单">追踪 · 0x3472…da7e</span><span class="addr">0x3472ccf6209925204b9cf352171ee150904fda7e</span></td><td><span class="chip">BSC <b>仅辅助</b></span><span class="chip">ETH <b>仅辅助</b></span><span class="chip">Base <b>仅辅助</b></span></td><td class="num">221</td><td class="num">827</td><td class="when">12.6 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户追踪钱包清单">追踪 · 0x7a23…d2e6</span><span class="addr">0x7a2363a401b2340c7941dd2eeff0196a5078d2e6</span></td><td><span class="chip">BSC <b>仅辅助</b></span><span class="chip">ETH <b>仅辅助</b></span><span class="chip">Base <b>仅辅助</b></span></td><td class="num">194</td><td class="num">1177</td><td class="when">12.7 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户追踪钱包清单">追踪 · 0x877a…aaac</span><span class="addr">0x877af245c61289b24f0c619a4346cdbc68f1aaac</span></td><td><span class="chip">BSC <b>仅辅助</b></span><span class="chip">ETH <b>仅辅助</b></span><span class="chip">Base <b>仅辅助</b></span></td><td class="num">156</td><td class="num">1032</td><td class="when">13.7 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户追踪钱包清单">追踪 · 0x4d96…26f3</span><span class="addr">0x4d9644d05fe2123b4eafa8d7fd31b0ea430726f3</span></td><td><span class="chip">BSC <b>仅辅助</b></span><span class="chip">ETH <b>仅辅助</b></span><span class="chip">Base <b>仅辅助</b></span></td><td class="num">151</td><td class="num">648</td><td class="when">刚刚</td></tr><tr class=""><td class="who"><span class="name" title="用户追踪钱包清单">追踪 · 0x7e8f…76c5</span><span class="addr">0x7e8fb0392542812476d9f2d0d71c01d1fa0776c5</span></td><td><span class="chip">BSC <b>仅辅助</b></span><span class="chip">ETH <b>仅辅助</b></span><span class="chip">Base <b>仅辅助</b></span></td><td class="num">78</td><td class="num">409</td><td class="when">18.8 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户追踪钱包清单">追踪 · 0xddac…2127</span><span class="addr">0xddac928a240bdace3994c2cc0783d4e29a002127</span></td><td><span class="chip">BSC <b>仅辅助</b></span><span class="chip">ETH <b>仅辅助</b></span><span class="chip">Base <b>仅辅助</b></span></td><td class="num">31</td><td class="num">521</td><td class="when">13.5 小时前</td></tr><tr class=""><td class="who"><span class="name" title="用户追踪钱包清单">追踪 · 0x3391…c07d</span><span class="addr">0x3391a39a1b508e54a361924a26056c01c1c2c07d</span></td><td><span class="chip">BSC <b>仅辅助</b></span><span class="chip">ETH <b>仅辅助</b></span><span class="chip">Base <b>仅辅助</b></span></td><td class="num"></td><td class="num">328</td><td class="when">8.6 天前</td></tr><tr class="row-silent"><td class="who"><span class="name" title="用户追踪钱包清单">追踪 · 0x01db…d845</span><span class="addr">0x01db37579e55ce13f4504019025e36047bdad845</span></td><td><span class="chip">BSC <b>仅辅助</b></span><span class="chip">ETH <b>仅辅助</b></span><span class="chip">Base <b>仅辅助</b></span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr><tr class="row-silent"><td class="who"><span class="name" title="用户追踪钱包清单">追踪 · 0xeb89…f31d</span><span class="addr">0xeb89055e16ae1c1e42ad6770a7344ff5c7b4f31d</span></td><td><span class="chip">BSC <b>仅辅助</b></span><span class="chip">ETH <b>仅辅助</b></span><span class="chip">Base <b>仅辅助</b></span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr><tr class="row-silent"><td class="who"><span class="name" title="用户追踪钱包清单">追踪 · 0xfe27…1e79</span><span class="addr">0xfe277aa25a4f65a182c0ec135854794eb7131e79</span></td><td><span class="chip">BSC <b>仅辅助</b></span><span class="chip">ETH <b>仅辅助</b></span><span class="chip">Base <b>仅辅助</b></span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr></tbody>
+    </table>
+  </section>
+  <section>
+    <h2><span class="dot" style="background:#868e96"></span>已停用
+      <span class="count">12</span></h2>
+    <p class="note">enabled = 0：留着记录，不再拉链上流水</p>
+    <table>
+      <thead><tr>
+        <th>名字 / 地址</th><th>链 · 阈值</th><th>近 7 天</th><th>累计</th><th>最近动静</th>
+      </tr></thead>
+      <tbody><tr class=""><td class="who"><span class="name" title="@whitestar224">(无名)（Solana）</span><span class="addr">JDd3hy3gQn2V982mi1zqhNqUw1GfV2UL6g76STojCJPN</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num">2548</td><td class="when">26.1 天前</td></tr><tr class=""><td class="who"><span class="name" title="@whitestar224">(无名)（Solana）</span><span class="addr">8yJFWmVTQq69p6VJxGwpzW7ii7c5J9GRAtHCNMMQPydj</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num">228</td><td class="when">25.8 天前</td></tr><tr class=""><td class="who"><span class="name" title="@whitestar224">(无名)（Solana）</span><span class="addr">DfMxre4cKmvogbLrPigxmibVTTQDuzjdXojWzjCXXhzj</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num">85</td><td class="when">25.9 天前</td></tr><tr class=""><td class="who"><span class="name" title="@whitestar224">(无名)（Solana）</span><span class="addr">BtMBMPkoNbnLF9Xn552guQq528KKXcsNBNNBre3oaQtr</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num">32</td><td class="when">25.9 天前</td></tr><tr class=""><td class="who"><span class="name" title="Bonk Guy 公开钱包">Bonk Guy (Unipcs)（Solana）</span><span class="addr">2heJbC32Tpfcb3nbUb5ER61K11FGZVfVGtVnDm6LDogF</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num">12</td><td class="when">30.8 天前</td></tr><tr class=""><td class="who"><span class="name" title="@whitestar224">(无名)（Solana）</span><span class="addr">9FNz4MjPUmnJqTf6yEDbL1D4SsHVh7uA8zRHhR5K138r</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num">1</td><td class="when">28.5 天前</td></tr><tr class="row-silent"><td class="who"><span class="name" title="@whitestar224">(无名)（Solana）</span><span class="addr">ATFRUwvyMh61w2Ab6AZxUyxsAfiiuG1RqL6iv3Vi9q2B</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr><tr class="row-silent"><td class="who"><span class="name" title="@whitestar224">(无名)（Solana）</span><span class="addr">8rvAsDKeAcEjEkiZMug9k8v1y8mW6gQQiMobd89Uy7qR</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr><tr class="row-silent"><td class="who"><span class="name" title="@whitestar224">(无名)（Solana）</span><span class="addr">Gv7CnRo2L2SJ583XEfoKHKbmWK3wNoBDxVoJqMKJR4Nu</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr><tr class="row-silent"><td class="who"><span class="name" title="@whitestar224">(无名)（Solana）</span><span class="addr">EnQLCLB7NWojruXXNopgH7jhkwoHihTpuzsrtsM2UCSe</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr><tr class="row-silent"><td class="who"><span class="name" title="@whitestar224">(无名)（Solana）</span><span class="addr">4DdrfiDHpmx55i4SPssxVzS9ZaKLb8qr45NKY9Er9nNh</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr><tr class="row-silent"><td class="who"><span class="name" title="Bonk Guy 公开钱包">Bonk Guy (Unipcs)（Solana）</span><span class="addr">5M8ACGKEXG1ojKDTMH3sMqhTihTgHYMSsZc6W8i7QW3Y</span></td><td><span class="chip chip-off" title="Solana 已停用">Solana · 停用</span></td><td class="num"></td><td class="num"></td><td class="when">—</td></tr></tbody>
+    </table>
+  </section>
+  <footer>
+    <b>分类口径</b>：A = 有真名且阈值 &lt; 1 万 U（会真的弹窗，分 Elysium / EVM / Solana 三族，
+    因为同车口径不同）；B = 阈值 1 万 U 或名字仍是「身份待核验 · 0x…」（基本不会响）；
+    C = 阈值 10 亿 U 的辅助地址，只凑同车人数，<b>永不单独弹窗</b>；D = 已停用。<br>
+    <b>同车口径</b>：EVM 是「含核心钱包 ≥ 2 人」，Solana 不设核心、任意 3 人 + 钱闸。<br>
+    <span style="color:#9ca3af">灰色行 = 一条成交都还没抓到过（地址可能不活跃或填错）。</span>
+  </footer>
+</div>
+<script>
+(function () {
+  var btn = document.getElementById('copy-btn');
+  var tip = document.getElementById('copy-tip');
+  var pre = document.getElementById('plain-text');
+  if (!btn || !pre) return;
+  var reset = function (text, ok) {
+    btn.textContent = text;
+    btn.classList.toggle('done', !!ok);
+    setTimeout(function () {
+      btn.textContent = '复制纯文本名单（可直接贴到 X）';
+      btn.classList.remove('done');
+    }, 2200);
+  };
+  btn.addEventListener('click', function () {
+    var text = pre.textContent || '';
+    var done = function () { reset('已复制 ' + text.split('\n').length + ' 行', true); };
+    var fallback = function () {
+      // file:// 下 clipboard API 可能被拒：退回到「选中 + execCommand」
+      var range = document.createRange();
+      range.selectNodeContents(pre);
+      var sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      if (!ok && tip) tip.textContent = '自动复制被浏览器拦了：上面那段已选中，按 Ctrl/⌘+C 即可';
+      reset(ok ? '已复制' : '请按 Ctrl/⌘+C', ok);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else {
+      fallback();
+    }
+  });
+})();
+</script>
+</body></html>
