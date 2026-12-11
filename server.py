@@ -17125,6 +17125,10 @@ AICOIN_DEFAULT_PUBLIC_KEY_VERSION = "1744770600"
 # 留下第一次失败的真实原因**，不会假装成功。
 AICOIN_REST_FAILURE: dict[str, Any] = {"until": 0.0, "reason": ""}
 AICOIN_REST_COOLDOWN_SECONDS = float(env_value("AICOIN_REST_COOLDOWN_SECONDS", "300") or 300)
+# 「token 过期」和「网络连不上」不是一类故障：前者换一条 token 就能好，套 5 分钟冷却
+# 等于让卡片白躺 5 分钟。2026-12-11 实测 AICoin 会在客户端刷新时**滚动作废旧 token**
+# （同一秒内新 token 能用、旧 token 立刻 login required），所以这条通道几分钟就能自愈。
+AICOIN_TOKEN_COOLDOWN_SECONDS = float(env_value("AICOIN_TOKEN_COOLDOWN_SECONDS", "30") or 30)
 # 客户端调试口探测的「负缓存」。AiCoin 没开的时候，每次刷新都去敲一次 9222 会白等
 # 2~4 秒（有代理时更慢），一分钟内敲过失败就直接跳过，别把整块榜单拖慢。
 AICOIN_CDP_PROBE: dict[str, float] = {"until": 0.0}
@@ -17627,6 +17631,10 @@ def aicoin_rest_hot_payload() -> dict[str, Any]:
         root = aicoin_decrypt_response(response, aes_key, aes_iv)
         items, count = aicoin_hot_items_from_root(root)
         if items:
+            # 把这次真的能用的 token 存回 aicoin_payload_token.txt：候选里第一位就是它，
+            # 下一轮刷新不用再拿一个失效 token 白等一次 403（2026-12-11 实测每条 1.9 秒）。
+            if token != aicoin_cached_payload_token():
+                save_aicoin_payload_token(token)
             return {
                 "ok": True,
                 "endpoint": "POST https://vip-pcapi.aicoin.com/api/upgrade/billboard/getHotCoinHour",
@@ -17657,6 +17665,18 @@ def aicoin_rest_hint(exc: BaseException) -> str:
             return "官方接口要求重新登录（login required）"
         return f"官方接口返回了空榜单（{detail[:40]}）" if detail else "官方接口返回了空榜单"
     return f"官方接口异常（{type(exc).__name__}）"
+
+
+def aicoin_rest_cooldown(hint: str) -> float:
+    """按失败类型决定官方接口这条通道歇多久。
+
+    网络层的问题（超时、本机直连被重置）短时间内不会自己好，吃 :data:`AICOIN_REST_COOLDOWN_SECONDS`；
+    其余（``login required``、空榜单、本机没有授权态）都是「换一条 token 就能好」，
+    只吃 :data:`AICOIN_TOKEN_COOLDOWN_SECONDS`，否则一张卡片会白白僵 5 分钟。
+    """
+    if any(word in hint for word in ("超时", "连不上")):
+        return AICOIN_REST_COOLDOWN_SECONDS
+    return AICOIN_TOKEN_COOLDOWN_SECONDS
 
 
 def aicoin_client_hint(exc: BaseException) -> str:
@@ -17926,7 +17946,7 @@ def fetch_aicoin() -> dict[str, Any]:
         except Exception as exc:
             rest_exc = exc
             rest_hint = aicoin_rest_hint(exc)
-            AICOIN_REST_FAILURE["until"] = time.time() + AICOIN_REST_COOLDOWN_SECONDS
+            AICOIN_REST_FAILURE["until"] = time.time() + aicoin_rest_cooldown(rest_hint)
             AICOIN_REST_FAILURE["reason"] = rest_hint
     else:
         remaining = max(0, int(AICOIN_REST_FAILURE["until"] - time.time()))

@@ -341,5 +341,86 @@ class AicoinLiveReasonTests(unittest.TestCase):
             self.assertEqual(fallback["liveError"], "官方接口要求重新登录（login required）")
 
 
+class AicoinTokenPersistenceTests(unittest.TestCase):
+    """能用的 token 要落盘，下一轮别再从失效那条开始试。
+
+    2026-12-11：用户重新登录后可用 token 只出现在 leveldb 里，而
+    ``aicoin_payload_token.txt`` 里还是旧会话 —— 每轮刷新都先拿旧 token 打一次
+    （实测白等 1.9 秒 + 403），才轮到能用的那条。成功时把赢家写回去就没有这笔开销。
+    """
+
+    def test_working_token_is_persisted_for_the_next_round(self):
+        dead, good = "dead-token-0000000000000000", "good-token-1111111111111111"
+        calls: list[str] = []
+
+        class FakeResponse:
+            def __init__(self, token):
+                self.token = token
+                self.headers: dict[str, str] = {}
+
+            def raise_for_status(self):
+                return None
+
+        def fake_post(url, json=None, headers=None, cookies=None, timeout=None):
+            token = (json or {}).get("token", "")
+            calls.append(token)
+            return FakeResponse(token)
+
+        def fake_decrypt(response, aes_key, aes_iv):
+            if response.token == dead:
+                return {"success": False, "message": "login required", "status": 403, "data": None}
+            return {"list": [{"coinShow": "ZEC"}], "count": 1}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            token_path = Path(tmp) / "aicoin_payload_token.txt"
+            token_path.write_text(dead, encoding="utf-8")
+            with unittest.mock.patch.object(server, "AICOIN_PAYLOAD_TOKEN_PATH", token_path), \
+                    unittest.mock.patch.object(server, "aicoin_token_candidates", lambda: [dead, good]), \
+                    unittest.mock.patch.object(server, "aicoin_encrypt_body", lambda body: ({"token": body["token"]}, b"", b"")), \
+                    unittest.mock.patch.object(server, "aicoin_decrypt_response", fake_decrypt), \
+                    unittest.mock.patch.object(server.requests, "post", fake_post):
+                payload = server.aicoin_rest_hot_payload()
+
+            self.assertEqual(calls, [dead, good])
+            self.assertEqual(payload["count"], 1)
+            self.assertEqual(token_path.read_text(encoding="utf-8").strip(), good)
+
+
+class AicoinRestCooldownTests(unittest.TestCase):
+    """只有「网络层」失败才吃 5 分钟冷却，token 类失败 30 秒就能重试。
+
+    2026-12-11：``login required``（token 被客户端滚动作废）套了 300 秒冷却，
+    结果卡片在缓存上僵了整整 5 分钟，而实际上 30 秒后换条 token 就通了。
+    """
+
+    def test_login_failure_uses_the_short_cooldown(self):
+        self.assertEqual(server.aicoin_rest_cooldown("官方接口要求重新登录（login required）"),
+                         server.AICOIN_TOKEN_COOLDOWN_SECONDS)
+        self.assertLess(server.AICOIN_TOKEN_COOLDOWN_SECONDS, server.AICOIN_REST_COOLDOWN_SECONDS)
+
+    def test_network_failure_keeps_the_long_cooldown(self):
+        self.assertEqual(server.aicoin_rest_cooldown("官方接口连不上（本机直连被重置，需要代理）"),
+                         server.AICOIN_REST_COOLDOWN_SECONDS)
+        self.assertEqual(server.aicoin_rest_cooldown("官方接口超时"), server.AICOIN_REST_COOLDOWN_SECONDS)
+
+    def test_empty_board_also_retries_soon(self):
+        self.assertEqual(server.aicoin_rest_cooldown("官方接口返回了空榜单（empty response）"),
+                         server.AICOIN_TOKEN_COOLDOWN_SECONDS)
+
+    def test_fetch_aicoin_sets_the_cooldown_from_the_failure_kind(self):
+        with unittest.mock.patch.object(server, "AICOIN_REST_FAILURE", {"until": 0.0, "reason": ""}), \
+                unittest.mock.patch.object(server, "aicoin_rest_hot_payload",
+                                           side_effect=RuntimeError("AICoin encrypted API returned no hot rows (login required)")), \
+                unittest.mock.patch.object(server, "aicoin_client_hot_payload",
+                                           side_effect=RuntimeError("127.0.0.1:9222 调试口未开启")), \
+                unittest.mock.patch.object(server, "source_fallback_allowed", lambda *a, **k: False), \
+                unittest.mock.patch.object(server, "cached_or_fallback_source", side_effect=lambda key, fetcher, **kw: fetcher()):
+            before = time.time()
+            server.fetch_aicoin()
+            state = server.AICOIN_REST_FAILURE
+        self.assertAlmostEqual(state["until"] - before, server.AICOIN_TOKEN_COOLDOWN_SECONDS, delta=5)
+        self.assertIn("login required", state["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

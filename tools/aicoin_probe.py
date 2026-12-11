@@ -12,7 +12,9 @@
 
 口径（与 server.py 保持一致，改那边记得同步）：
 * 公钥 / 版本号 = `AICOIN_DEFAULT_PUBLIC_KEY` / `AICOIN_DEFAULT_PUBLIC_KEY_VERSION`；
-* token 候选顺序 = 环境变量 → `.runtime-cache/aicoin_payload_token.txt` → 客户端 Cookies；
+* token 候选顺序 = 环境变量 → `.runtime-cache/aicoin_payload_token.txt` → 客户端
+  localStorage/IndexedDB 的 leveldb → 客户端 Cookies（客户端在跑时 Cookies 通常是锁的，
+  重新登录后真正能用的新 token 只在 leveldb 里，这段扫描不能省）；
 * 外网走系统代理（`trust_env=True`），loopback 才用 `--noproxy`。
 """
 
@@ -90,27 +92,73 @@ def cookie_tokens() -> dict[str, str]:
     return values
 
 
-def token_candidates() -> list[str]:
+TOKEN_PATTERNS = (
+    rb'"token"\s*:\s*"([^"\\]{20,1000})"',
+    rb'token["\x00\x01:=, ]{1,16}([A-Za-z0-9+/_=\-.]{20,1000})',
+)
+
+
+def leveldb_tokens() -> list[str]:
+    """扫客户端 localStorage / IndexedDB 的 leveldb，捡登录后写入的新 token。
+
+    2026-12-11 的教训：探针原来不扫这里，只试「环境变量 → 旧 token 文件 →
+    被锁住的 Cookies」，于是用户明明重新登录了，探针还一直报 login required，
+    而服务端（``server.aicoin_token_candidates()`` 里有这段扫描）早就通了。
+    诊断工具必须和服务端同一套口径，否则查出来的结论是反的。
+    """
     out: list[str] = []
+    data_dir = app_data_dir()
+    for root in (
+        data_dir / "Local Storage" / "leveldb",
+        data_dir / "IndexedDB" / "file__0.indexeddb.leveldb",
+    ):
+        if not root.exists():
+            continue
+        for path in root.glob("*"):
+            if path.suffix.lower() not in {".ldb", ".log"}:
+                continue
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                continue
+            for pattern in TOKEN_PATTERNS:
+                for match in re.finditer(pattern, raw):
+                    token = match.group(1).decode("utf-8", errors="ignore").strip()
+                    if 20 <= len(token) <= 1000:
+                        out.append(token)
+    return out
+
+
+def token_candidates_labelled() -> list[tuple[str, str]]:
+    """按服务端的顺序收集候选，并记住每个 token 是从哪儿来的。"""
+    out: list[tuple[str, str]] = []
     for name in ("AICOIN_PAYLOAD_TOKEN", "AICOIN_TOKEN", "AICOIN_AUTH_TOKEN", "AICOIN_WEB_TOKEN"):
         value = os.environ.get(name, "").strip()
         if value:
-            out.append(value)
+            out.append((value, f"环境变量 {name}"))
     try:
         cached = PAYLOAD_TOKEN_PATH.read_text(encoding="utf-8").strip()
         if 20 <= len(cached) <= 1000:
-            out.append(cached)
+            out.append((cached, "aicoin_payload_token.txt"))
     except OSError:
         pass
+    for value in leveldb_tokens():
+        out.append((value, "leveldb"))
     cookies = cookie_tokens()
     for name in ("aicoin_token", "aicoin_session", "access_token"):
         if value := cookies.get(name):
-            out.append(value)
-    unique: list[str] = []
-    for value in out:
-        if value not in unique:
-            unique.append(value)
+            out.append((value, f"cookie {name}"))
+    unique: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for value, origin in out:
+        if value and value not in seen:
+            unique.append((value, origin))
+            seen.add(value)
     return unique
+
+
+def token_candidates() -> list[str]:
+    return [value for value, _ in token_candidates_labelled()]
 
 
 def encrypt_body(body: dict) -> tuple[dict[str, str], bytes, bytes]:
@@ -155,7 +203,12 @@ def decrypt_response(response: requests.Response, aes_key: bytes, aes_iv: bytes)
         return envelope
     decryptor = Cipher(algorithms.AES(aes_key), modes.CBC(aes_iv)).decryptor()
     raw = decryptor.update(base64.b64decode(data)) + decryptor.finalize()
-    raw = PKCS7(128).unpadder().update(raw) + PKCS7(128).unpadder().finalize()
+    # 必须复用同一个 unpadder：拆成两个实例时，第一个吃掉了全部密文、
+    # 第二个手里没数据，finalize() 必然抛 Invalid padding bytes。
+    # 这条 bug 只在「真的拿到加密响应」时才暴露（data=null 的 login required
+    # 走的是上面那条 early return），所以 2026-12-11 一直误报「token 不对」。
+    unpadder = PKCS7(128).unpadder()
+    raw = unpadder.update(raw) + unpadder.finalize()
     if response.headers.get("decompress"):
         try:
             raw = gzip.decompress(bytes.fromhex(raw.decode("ascii")))
@@ -206,10 +259,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--raw", action="store_true", help="打印解密后的原文（截断 1200 字）")
     args = parser.parse_args(argv)
 
-    tokens = [args.token] if args.token else token_candidates()
+    if args.token:
+        tokens = [(args.token, "命令行 --token")]
+    else:
+        tokens = token_candidates_labelled()
     print(f"[token] 候选 {len(tokens)} 个")
+    for index, (_, origin) in enumerate(tokens, 1):
+        print(f"    {index}. 来源 {origin}")
     if not tokens:
-        print("没有任何 token：客户端没登录过、也没有 aicoin_payload_token.txt")
+        print("没有任何 token：客户端没登录过、也没有 aicoin_payload_token.txt / leveldb 登录态")
         return 2
 
     body_base = {
@@ -232,17 +290,17 @@ def main(argv: list[str] | None = None) -> int:
     session = requests.Session()
     session.trust_env = True  # 外网必须吃系统代理
 
-    for index, token in enumerate(tokens[:8], 1):
+    for index, (token, origin) in enumerate(tokens[:8], 1):
         body = {**body_base, "token": token}
         payload, aes_key, aes_iv = encrypt_body(body)
         started = time.time()
         try:
             response = session.post(URL, json=payload, headers=headers, timeout=10)
         except Exception as exc:
-            print(f"[{index}] 请求异常 {type(exc).__name__}: {str(exc)[:200]}")
+            print(f"[{index}] 请求异常 {type(exc).__name__}: {str(exc)[:200]}（来源 {origin}）")
             continue
         elapsed = time.time() - started
-        print(f"[{index}] HTTP {response.status_code} · {elapsed:.2f}s · token …{token[-8:]}")
+        print(f"[{index}] HTTP {response.status_code} · {elapsed:.2f}s · token …{token[-8:]}（来源 {origin}）")
         if response.status_code != 200:
             print(f"    body {response.text[:200]}")
             continue
