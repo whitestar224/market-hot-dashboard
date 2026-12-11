@@ -17176,8 +17176,210 @@ def ensure_aicoin_cdp_ready(host: str, port: str) -> None:
     取不到数据的兜底不在这里：``cached_or_fallback_source`` 会回落上一次真实榜单，
     并标成 stale + 「X 分钟前」，页面不会空。客户端想接进来，用户自己带
     ``--remote-debugging-port=9222`` 启动一次即可，只要它开着就一直能用。
+
+    2026-12-11 用户拍板改了**启动**这一侧：服务启动时可以用
+    :func:`maybe_autostart_aicoin_client` 带调试口拉一次（只一次、不杀已有窗口、
+    失败不重试）。**刷新路径仍然一个 GUI 都不许起** —— 这条不变。
     """
     return
+
+
+# ---- 服务启动时的一次性拉起（2026-12-11 用户拍板：「启动的时候就用调试口打开」）----
+# 与 ensure_aicoin_cdp_ready 的分工：那个每轮刷新都会走，永不启动 GUI；这个只在进程
+# 启动时调一次。三条闸保证「无感」：客户端已经在跑 / 9222 已就绪 / 十分钟内刚试过，
+# 任一命中直接放弃，**绝不杀窗口、绝不反复弹窗**（2026-11-05 那次就是死在这里）。
+AICOIN_AUTOSTART: dict[str, Any] = {"attempted": False, "lastSkipped": ""}
+AICOIN_AUTOSTART_STATE_PATH = PERSIST_CACHE_DIR / "aicoin_autostart.json"
+AICOIN_AUTOSTART_COOLDOWN_SECONDS = 600
+AICOIN_AUTOSTART_WAIT_SECONDS = 20.0
+AICOIN_AUTOSTART_SETTLE_SECONDS = 4.0
+AICOIN_AUTOSTART_FLAG = "--remote-debugging-port=9222"
+
+
+def aicoin_executable_path() -> Path | None:
+    """找 AiCoin.exe：环境变量 → 注册表（App Paths / 卸载项 DisplayIcon 同目录）→ 常见目录。
+
+    本机实测：只注册了卸载项，``DisplayIcon = D:\\AICOIN\\uninstallerIcon.ico``，
+    ``InstallLocation`` 还是空的 —— 所以必须从 DisplayIcon 反推安装目录。
+    """
+    for name in ("AICOIN_EXE_PATH", "AICOIN_EXECUTABLE"):
+        value = (env_value(name) or "").strip().strip('"')
+        if value and Path(value).is_file():
+            return Path(value)
+
+    candidates: list[Path] = []
+    try:
+        import winreg
+    except ImportError:
+        winreg = None  # type: ignore[assignment]
+    if winreg is not None:
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for app in ("AiCoin.exe", "aicoin.exe"):
+                try:
+                    with winreg.OpenKey(
+                        root, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{app}"
+                    ) as key:
+                        candidates.append(Path(str(winreg.QueryValueEx(key, "")[0])))
+                except OSError:
+                    pass
+            for sub in (
+                r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+                r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            ):
+                try:
+                    parent = winreg.OpenKey(root, sub)
+                except OSError:
+                    continue
+                index = 0
+                while True:
+                    try:
+                        child_name = winreg.EnumKey(parent, index)
+                    except OSError:
+                        break
+                    index += 1
+                    try:
+                        with winreg.OpenKey(parent, child_name) as child:
+                            def _value(name: str) -> str:
+                                try:
+                                    return str(winreg.QueryValueEx(child, name)[0] or "")
+                                except OSError:
+                                    return ""
+
+                            display = _value("DisplayName")
+                            if "aicoin" not in display.lower():
+                                continue
+                            icon = _value("DisplayIcon")
+                            location = _value("InstallLocation")
+                    except OSError:
+                        continue
+                    if location:
+                        candidates.append(Path(location) / "AiCoin.exe")
+                    if icon:
+                        candidates.append(Path(icon.strip('"')).parent / "AiCoin.exe")
+                parent.Close()
+
+    local = os.environ.get("LOCALAPPDATA", "")
+    program_files = os.environ.get("PROGRAMFILES", "")
+    candidates.extend(
+        Path(raw)
+        for raw in (
+            os.path.join(local, "Programs", "AiCoin", "AiCoin.exe") if local else "",
+            os.path.join(local, "AiCoin", "AiCoin.exe") if local else "",
+            os.path.join(program_files, "AiCoin", "AiCoin.exe") if program_files else "",
+        )
+        if raw
+    )
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _aicoin_autostart_last_attempt_ms() -> int:
+    state = read_json_cache(AICOIN_AUTOSTART_STATE_PATH)
+    return int(safe_float(state.get("lastAttemptAt"), 0))
+
+
+def maybe_autostart_aicoin_client(*, reason: str = "service-start") -> dict[str, Any]:
+    """启动时带 ``--remote-debugging-port=9222`` 拉起 AiCoin —— **只一次**。
+
+    开关：``AICOIN_CDP_AUTOSTART=0`` 关掉。返回值里的 ``skipped`` 说明为什么没动，
+    调用方照抄一行日志即可（别在失败路径上刷屏）。
+    """
+    result: dict[str, Any] = {
+        "started": False, "reason": reason, "skipped": "", "exe": "", "cdpReady": False,
+    }
+    flag = str(env_value("AICOIN_CDP_AUTOSTART", "1") or "1").strip().lower()
+    if flag in {"0", "false", "off", "no", "disabled"}:
+        result["skipped"] = "disabled-by-env"
+        AICOIN_AUTOSTART["lastSkipped"] = result["skipped"]
+        return result
+    if AICOIN_AUTOSTART["attempted"]:
+        result["skipped"] = "already-attempted"
+        return result
+    host = env_value("AICOIN_CDP_HOST", "127.0.0.1") or "127.0.0.1"
+    port = env_value("AICOIN_CDP_PORT", "9222")
+    if aicoin_cdp_ready(host, port):
+        result["skipped"] = "cdp-already-ready"
+        AICOIN_AUTOSTART["lastSkipped"] = result["skipped"]
+        return result
+    if aicoin_client_running():
+        # 窗口开着但没带调试口：不杀、不重启（2026-11-05 的教训），交给用户自己开一次。
+        result["skipped"] = "client-running-without-cdp"
+        AICOIN_AUTOSTART["lastSkipped"] = result["skipped"]
+        return result
+    now_ms = int(time.time() * 1000)
+    last_attempt = _aicoin_autostart_last_attempt_ms()
+    if last_attempt and now_ms - last_attempt < AICOIN_AUTOSTART_COOLDOWN_SECONDS * 1000:
+        result["skipped"] = "cooldown"
+        AICOIN_AUTOSTART["lastSkipped"] = result["skipped"]
+        return result
+
+    exe = aicoin_executable_path()
+    result["exe"] = str(exe or "")
+    AICOIN_AUTOSTART["attempted"] = True
+    try:
+        write_json_cache(AICOIN_AUTOSTART_STATE_PATH, {"lastAttemptAt": now_ms, "reason": reason})
+    except Exception:
+        pass  # 写不了状态也不影响这次拉起，最多下次多试一次
+    if not exe:
+        result["skipped"] = "exe-not-found"
+        AICOIN_AUTOSTART["lastSkipped"] = result["skipped"]
+        return result
+
+    creationflags = 0
+    for name in ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+        creationflags |= int(getattr(subprocess, name, 0))
+    try:
+        subprocess.Popen(  # noqa: S603 - 固定参数、固定可执行文件
+            [str(exe), AICOIN_AUTOSTART_FLAG],
+            cwd=str(exe.parent),  # Electron 有些资源按 cwd 找，别继承服务端的工作目录
+            close_fds=True,
+            creationflags=creationflags,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:
+        result["skipped"] = f"launch-failed: {type(exc).__name__}"
+        AICOIN_AUTOSTART["lastSkipped"] = result["skipped"]
+        return result
+
+    result["started"] = True
+    deadline = time.time() + AICOIN_AUTOSTART_WAIT_SECONDS
+    while time.time() < deadline:
+        if aicoin_cdp_ready(host, port):
+            result["cdpReady"] = True
+            break
+        time.sleep(1.0)
+    if result["cdpReady"]:
+        # 客户端会「先起来、再自己退出」（登录态失效时就是 6 秒后 app quit），
+        # 只探一次会把这种假成功写进日志。多等 4 秒复检一次。
+        time.sleep(AICOIN_AUTOSTART_SETTLE_SECONDS)
+        result["stillReady"] = aicoin_cdp_ready(host, port)
+        result["clientAlive"] = aicoin_client_running()
+    return result
+
+
+def log_aicoin_autostart() -> None:
+    """把 autostart 的结果压成一行日志（启动线程里跑，失败也不能影响主流程）。"""
+    try:
+        result = maybe_autostart_aicoin_client()
+        if result.get("started"):
+            if result.get("cdpReady") and result.get("stillReady"):
+                tail = "调试口已就绪"
+            elif result.get("cdpReady"):
+                tail = "调试口一度就绪但客户端随后退出了（多半是登录态失效，需要手动登录一次）"
+            else:
+                tail = "调试口未在 20 秒内就绪"
+            print(f"[aicoin-autostart] 已拉起 {result.get('exe')}（{AICOIN_AUTOSTART_FLAG}）：{tail}", flush=True)
+        else:
+            print(f"[aicoin-autostart] 跳过：{result.get('skipped') or 'unknown'}", flush=True)
+    except Exception as exc:
+        print(f"[aicoin-autostart] 异常：{type(exc).__name__}: {str(exc)[:160]}", flush=True)
 
 
 def aicoin_cookie_values() -> dict[str, str]:
@@ -60839,6 +61041,7 @@ def main():
     parser.add_argument("--worker-market", action="store_true", help="以 market-worker 子进程模式运行（不监听 HTTP，只抓 12 源写快照）；默认已并入主进程线程，只有 XINGYUN_INPROC_MARKET_WORKER=0 / --no-inproc-worker 时才需要单独起")
     parser.add_argument("--worker-market-interval", type=float, default=60.0, help="market-worker 抓取间隔（秒）")
     parser.add_argument("--no-inproc-worker", action="store_true", help="不在本进程里跑 market worker（退回「两个裸进程」的旧部署方式）")
+    parser.add_argument("--no-aicoin-autostart", action="store_true", help="启动时不带调试口拉起 AiCoin（等价 AICOIN_CDP_AUTOSTART=0）")
     args = parser.parse_args()
     if args.worker_market:
         # 子进程模式：绕过 HTTP 绑定与全部监控循环，只跑 market 抓取循环。
@@ -60952,6 +61155,12 @@ def main():
     BTC_MA_MONITOR.set_alert_callback(send_btc_ma_desktop_alert)
     if args.port == primary_monitor_port:
         BTC_MA_MONITOR.start()
+    # AICoin 调试口：启动时带 --remote-debugging-port=9222 拉一次（2026-12-11 用户拍板）。
+    # 放后台线程，最多等 20 秒，不阻塞启动；窗口已开 / 9222 已就绪 / 十分钟内试过都跳过。
+    if args.port == primary_monitor_port and not args.no_aicoin_autostart:
+        threading.Thread(
+            target=log_aicoin_autostart, daemon=True, name="aicoin-autostart"
+        ).start()
     # 地址集群：候选来自热门榜 + 涨幅榜 + 价格异动，数据走 Arkham 网页端签名通路。
     # 只在主端口起 —— 多端口并存时不该几条线一起去抓外网。
     if args.port == primary_monitor_port:
